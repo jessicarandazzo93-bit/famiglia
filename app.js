@@ -262,17 +262,18 @@ const loaders = {
 };
 const reload = async (...names) => { await Promise.all(names.map((n) => loaders[n]())); render(); };
 
-async function ensureDietShopping() {
-  if (!S.mine.follows_diet) return;
+// La spesa della dieta si aggiunge solo a mano, col bottone in Spesa (salta quello che è già in lista)
+async function addDietShopping() {
   const target = shopWeek();
   const pos = dietPos(target);
-  if (!pos) return;
-  const ws = ymd(target);
-  const { error } = await sb.from('diet_weeks_loaded').insert({ week_start: ws });
-  if (error) { if (error.code === '23505') return; throw error; }
-  const rows = DIET.settimane[pos.idx].spesa.map((name) => ({ name, category: 'dieta', week_start: ws }));
+  if (!pos) { toast('La dieta non è ancora iniziata'); return; }
+  const have = new Set(S.shopping.filter((i) => !i.done).map((i) => i.name.toLowerCase()));
+  const rows = DIET.settimane[pos.idx].spesa.filter((n) => !have.has(n.toLowerCase()))
+    .map((name) => ({ name, category: 'dieta', week_start: ymd(target) }));
+  if (!rows.length) { toast('È già tutto in lista'); return; }
   check(await sb.from('shopping_items').insert(rows));
-  await loaders.shopping();
+  await reload('shopping');
+  toast(`Aggiunte ${rows.length} cose della settimana ${pos.idx + 1}`);
 }
 
 function subscribe() {
@@ -339,7 +340,6 @@ async function start(user) {
   try {
     await Promise.all(Object.values(loaders).map((f) => f()));
     if (!S.profiles[user.id]) { renderName(); return; }
-    await ensureDietShopping();
     await checkPush();
     render();
     subscribe();
@@ -352,7 +352,7 @@ async function start(user) {
 // Quando si torna sull'app (es. dal telefono) aggiorno i dati condivisi
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && S.user && S.profiles[S.user.id]) {
-    ensureDietShopping().then(() => reload('shopping', 'tasks', 'events')).catch(() => {});
+    reload('shopping', 'tasks', 'events').catch(() => {});
   }
 });
 
@@ -564,7 +564,7 @@ function viewDieta() {
       <label class="f" for="d-start">Lunedì di inizio (vale per tutta la famiglia)</label>
       <input id="d-start" name="start" type="date" value="${esc(dietStart())}" data-fresh="1">
       <label class="f" style="display:flex;gap:8px;align-items:center;margin-top:10px">
-        <input id="d-follow" name="follow" type="checkbox" style="width:auto" ${S.mine.follows_diet ? 'checked' : ''} data-fresh="1"> Seguo il piano (mostra i pasti in "Oggi" e mette la spesa della dieta in lista)
+        <input id="d-follow" name="follow" type="checkbox" style="width:auto" ${S.mine.follows_diet ? 'checked' : ''} data-fresh="1"> Seguo il piano (mostra i pasti in "Oggi")
       </label>
       <p style="margin:12px 0 0"><button class="btn">Salva</button></p></form>
     <div class="card warn small">⚠️ Questo piano non sostituisce il parere della tua endocrinologa. Se allatti, se hai capogiri o se la pressione scende molto, avvisa il medico.</div>`;
@@ -756,6 +756,8 @@ function viewSpesa() {
       <select id="s-cat" name="category" style="flex:0 0 120px">${CATS.map(([k, l]) => `<option value="${k}" ${k === defCat ? 'selected' : ''}>${l}</option>`).join('')}</select>
       <button class="btn">+</button></div>
       ${quick ? `<details style="margin-top:6px"><summary>⚡ Aggiunte veloci</summary>${quick}</details>` : ''}
+      ${S.mine.follows_diet && (f === 'tutto' || f === 'dieta') && dietPos(shopWeek())
+        ? `<p style="margin:8px 0 0"><button type="button" class="btn ghost" data-act="diet-shop">🥗 Aggiungi la spesa della dieta (settimana ${dietPos(shopWeek()).idx + 1})</button></p>` : ''}
     </form>
     <div class="chips">${filters}</div>
     <div class="card">${todo.length ? groups : '<span class="muted">Niente da comprare qui 🎉</span>'}
@@ -1118,6 +1120,7 @@ app.addEventListener('click', async (e) => {
         check(await sb.from('shopping_items').delete().in('id', ids));
         break;
       }
+      case 'diet-shop': await addDietShopping(); break;
       case 'quick':
         check(await sb.from('shopping_items').insert({ name: v, category: el.dataset.c, week_start: ymd(shopWeek()) }));
         toast(`Aggiunto: ${v}`);
@@ -1274,7 +1277,6 @@ app.addEventListener('submit', async (e) => {
         }
         check(await sb.from('user_settings').upsert({ user_id: S.user.id, follows_diet: follows }));
         await Promise.all([loaders.settings(), loaders.mine()]);
-        await ensureDietShopping();
         S.dietWeek = null;
         render();
         toast('Salvato');

@@ -1,5 +1,6 @@
 // Servizio notifiche push della Famiglia.
-// - Chiamato ogni 5 minuti da pg_cron (header x-cron-secret): manda gli avvisi di differenziata e impegni.
+// - Chiamato ogni 5 minuti da pg_cron (header x-cron-secret): manda gli avvisi di differenziata e impegni,
+//   e un riassunto all'altro quando qualcuno aggiorna spesa o cose da fare.
 // - Chiamato dall'app con il login (body {test:true}): manda una notifica di prova ai telefoni di chi la chiede.
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import webpush from 'npm:web-push@3.6.7';
@@ -143,9 +144,49 @@ Deno.serve(async (req) => {
     }
   }
 
-  // pulizia del registro avvisi (una volta al giorno, verso le 4)
+  // --- Novità su spesa e cose da fare: UNA notifica riassuntiva all'altro ---
+  // Aspetto che chi aggiunge si fermi per 4 minuti (al massimo 20 minuti di attesa), così niente notifiche a raffica.
+  const QUIET = 4 * 60000, MAX_WAIT = 20 * 60000;
+  const { data: acts } = await sb.from('activity').select('*').eq('notified', false).order('created_at');
+  if (acts?.length) {
+    const { data: profs } = await sb.from('profiles').select('id,name');
+    const nameOf = (id: string | null) => (profs?.find((p) => p.id === id)?.name || 'Qualcuno').split(' ')[0];
+    const list = (arr: string[]) => arr.slice(0, 6).join(', ') + (arr.length > 6 ? ` e altre ${arr.length - 6}` : '');
+    const groups = new Map<string, any[]>();
+    for (const a of acts) {
+      const k = a.actor || '-';
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k)!.push(a);
+    }
+    const realNow = Date.now();
+    for (const [actor, items] of groups) {
+      const first = new Date(items[0].created_at).getTime();
+      const last = new Date(items[items.length - 1].created_at).getTime();
+      if (realNow - last < QUIET && realNow - first < MAX_WAIT) continue; // sta ancora scrivendo
+      // le "prenoto" prima di mandare, così due giri sovrapposti non le mandano due volte
+      const { data: claimed } = await sb.from('activity').update({ notified: true }).in('id', items.map((a) => a.id)).eq('notified', false).select('id');
+      if (!claimed?.length) continue;
+      const spesa = items.filter((a) => a.kind === 'spesa').map((a) => a.label);
+      const fare = items.filter((a) => a.kind === 'fare' && a.action === 'add').map((a) => a.label);
+      const fatto = items.filter((a) => a.kind === 'fare' && a.action === 'done').map((a) => a.label);
+      const who = nameOf(actor === '-' ? null : actor);
+      const lines = [
+        spesa.length ? `🛒 Spesa: ${list(spesa)}` : '',
+        fare.length ? `📋 Da fare: ${list(fare)}` : '',
+        fatto.length ? `✅ Fatto: ${list(fatto)}` : '',
+      ].filter(Boolean);
+      const title = spesa.length && !fare.length && !fatto.length ? `🛒 ${who} ha aggiunto alla spesa`
+        : !spesa.length && !fare.length ? `✅ ${who} ha fatto delle cose` : `${who} ha aggiornato le liste`;
+      for (const u of users) {
+        if (u !== actor) await send(u, { title, body: lines.join('\n'), tag: `novita-${actor}` });
+      }
+    }
+  }
+
+  // pulizia dei registri (una volta al giorno, verso le 4)
   if (new Date(now).getUTCHours() === 4 && new Date(now).getUTCMinutes() < 5) {
     await sb.from('notifications_sent').delete().lt('sent_at', new Date(Date.now() - 30 * DAY).toISOString());
+    await sb.from('activity').delete().eq('notified', true).lt('created_at', new Date(Date.now() - 30 * DAY).toISOString());
   }
   return json({ ok: true, sent, errors });
 });
