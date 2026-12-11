@@ -977,10 +977,16 @@ const fMonth = () => S.fmonth || ymNow();
 function finMonthTx(month, acc = 'all') {
   return S.fin.tx.filter((t) => t.day.startsWith(month) && (acc === 'all' || t.account_id === acc || t.to_account_id === acc));
 }
+// "Tutti insieme": i giroconti non contano (sono soldi che già avevate).
+// Un conto solo: quello che entra o esce da QUEL conto conta, giroconti compresi (es. +60 € nei contanti).
 function finTotals(month, acc = 'all') {
   let entrate = 0, uscite = 0;
   for (const t of finMonthTx(month, acc)) {
-    if (t.type === 'in') entrate += +t.amount;
+    if (t.type === 'transfer') {
+      if (acc === 'all') continue;
+      if (t.to_account_id === acc) entrate += +t.amount;
+      if (t.account_id === acc) uscite += +t.amount;
+    } else if (t.type === 'in') entrate += +t.amount;
     else if (t.type === 'out') uscite += +t.amount;
   }
   return { entrate, uscite, saldo: entrate - uscite };
@@ -1112,10 +1118,10 @@ function finStats(month, acc) {
   const t = finTotals(month, acc);
   const risp = t.entrate > 0 ? Math.round((t.saldo / t.entrate) * 100) : null;
   return `<div class="card"><div class="stats">
-      <div class="stat"><b class="amt in">${eur(t.entrate)}</b><span>entrate</span></div>
-      <div class="stat"><b class="amt out">${eur(t.uscite)}</b><span>uscite</span></div>
-      <div class="stat"><b style="color:${t.saldo >= 0 ? 'var(--green)' : 'var(--red)'}">${eur(t.saldo)}</b><span>${risp !== null && t.saldo > 0 ? `messo da parte (${risp}%)` : 'saldo del mese'}</span></div>
-    </div>${acc !== 'all' ? `<p class="small muted" style="margin:8px 0 0">Saldo attuale del conto: <b>${eur(finBalance(acc))}</b></p>` : ''}</div>`;
+      <div class="stat"><b class="amt in">${eur(t.entrate)}</b><span>${acc === 'all' ? 'entrate' : 'entrati'}</span></div>
+      <div class="stat"><b class="amt out">${eur(t.uscite)}</b><span>${acc === 'all' ? 'uscite' : 'usciti'}</span></div>
+      <div class="stat"><b style="color:${t.saldo >= 0 ? 'var(--green)' : 'var(--red)'}">${eur(t.saldo)}</b><span>${acc === 'all' && risp !== null && t.saldo > 0 ? `messo da parte (${risp}%)` : 'differenza del mese'}</span></div>
+    </div>${acc !== 'all' ? `<p class="small muted" style="margin:8px 0 0">Saldo attuale del conto: <b>${eur(finBalance(acc))}</b> · qui contano anche gli spostamenti tra conti (es. soldi ridati, prelievi).</p>` : ''}</div>`;
 }
 
 function finAddForm() {
@@ -1203,12 +1209,14 @@ function budgetBars(month) {
 }
 
 function txRow(t) {
-  const sign = t.type === 'in' ? '+' : t.type === 'out' ? '−' : '';
+  // un giroconto visto da un conto solo: + se entra in quel conto, − se esce
+  const dir = t.type !== 'transfer' ? t.type : S.facc === t.to_account_id ? 'in' : S.facc === t.account_id ? 'out' : 'transfer';
+  const sign = dir === 'in' ? '+' : dir === 'out' ? '−' : '';
   const title = t.type === 'transfer' ? `🔁 ${accLbl(t.account_id)} → ${accLbl(t.to_account_id)}` : catLbl(t.category_id);
   const who = t.created_by ? nameOf(t.created_by) : 'Claude';
   return `<li class="item"><div class="main" data-act="ftx-edit" data-v="${t.id}"><div class="title">${title}</div>
       <div class="meta">${t.type !== 'transfer' ? `${accLbl(t.account_id)} · ` : ''}${fmtDay(t.day)}${t.note ? ' · ' + esc(t.note) : ''} · ${esc(who)}</div></div>
-    <b class="amt ${t.type}">${sign}${eur(t.amount)}</b>
+    <b class="amt ${dir}">${sign}${eur(t.amount)}</b>
     <button class="x" data-act="ftx-del" data-v="${t.id}" aria-label="Elimina">✕</button></li>`;
 }
 
