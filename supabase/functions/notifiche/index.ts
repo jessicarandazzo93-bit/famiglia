@@ -1,6 +1,7 @@
 // Servizio notifiche push della Famiglia.
 // - Chiamato ogni 5 minuti da pg_cron (header x-cron-secret): manda gli avvisi di differenziata e impegni,
-//   e un riassunto all'altro quando qualcuno aggiorna spesa o cose da fare.
+//   un riassunto all'altro quando qualcuno aggiorna spesa o cose da fare, e gli avvisi dei soldi
+//   (budget all'80% e superato, rischio di chiudere in rosso, riepilogo il 1° del mese).
 // - Chiamato dall'app con il login (body {test:true}): manda una notifica di prova ai telefoni di chi la chiede.
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import webpush from 'npm:web-push@3.6.7';
@@ -183,9 +184,73 @@ Deno.serve(async (req) => {
     }
   }
 
+  // --- Soldi: budget, rischio rosso, riepilogo mensile (a tutti e due) ---
+  const eur = (n: number) => n.toLocaleString('it-IT', { style: 'currency', currency: 'EUR' });
+  const month = today.slice(0, 7);
+  const prevMonth = ymd(Date.UTC(+month.slice(0, 4), +month.slice(5, 7) - 2, 1)).slice(0, 7);
+  const monthIt = (m: string) => new Date(Date.UTC(+m.slice(0, 4), +m.slice(5, 7) - 1, 15)).toLocaleDateString('it-IT', { month: 'long', timeZone: 'UTC' });
+  const toAll = async (payload: Record<string, unknown>) => { for (const u of users) await send(u, payload); };
+  const [{ data: fcats }, { data: ftx }, { data: ftpl }] = await Promise.all([
+    sb.from('fin_categories').select('id,name,icon,type,budget').eq('archived', false),
+    sb.from('fin_tx').select('type,amount,day,category_id,template_id').gte('day', `${prevMonth}-01`),
+    sb.from('fin_templates').select('id,type,amount,monthly,active').eq('active', true).eq('monthly', true),
+  ]);
+  if (fcats && ftx) {
+    const inMonth = (m: string) => ftx.filter((t) => t.day.startsWith(m));
+    const totals = (m: string) => inMonth(m).reduce((a, t) => {
+      if (t.type === 'in') a.in += +t.amount; else if (t.type === 'out') a.out += +t.amount;
+      return a;
+    }, { in: 0, out: 0 });
+
+    // Budget: avviso all'80% e quando si supera (una volta per soglia e per mese)
+    const spent: Record<number, number> = {};
+    for (const t of inMonth(month)) if (t.type === 'out' && t.category_id) spent[t.category_id] = (spent[t.category_id] || 0) + +t.amount;
+    for (const c of fcats.filter((c) => c.type === 'out' && +c.budget > 0)) {
+      const s = spent[c.id] || 0, b = +c.budget;
+      if (s >= b) {
+        await once(`fin:${c.id}:${month}:80`); // niente avviso dell'80% dopo quello del superamento
+        if (await once(`fin:${c.id}:${month}:100`)) {
+          await toAll({ title: `🔴 Budget superato: ${c.icon} ${c.name}`, body: `Spesi ${eur(s)} su ${eur(b)} a ${monthIt(month)} (+${eur(s - b)}).`, tag: `bud-${c.id}` });
+        }
+      } else if (s >= b * 0.8 && (await once(`fin:${c.id}:${month}:80`))) {
+        await toAll({ title: `🟠 ${c.icon} ${c.name} quasi al limite`, body: `Spesi ${eur(s)} su ${eur(b)}: restano ${eur(b - s)} per ${monthIt(month)}.`, tag: `bud-${c.id}` });
+      }
+    }
+
+    const hour = new Date(now).getUTCHours();
+    // Rischio rosso: dal giorno 5, alle 9, se entrate - uscite - ricorrenti ancora da pagare va sotto zero
+    const notYet = (ftpl || []).filter((p) => !inMonth(month).some((x) => x.template_id === p.id));
+    const unknownIncome = notYet.some((p) => p.type === 'in' && !p.amount); // stipendio senza importo: niente stima
+    if (+today.slice(8, 10) >= 5 && hour >= 9 && !unknownIncome) {
+      const t = totals(month);
+      const pending = notYet.filter((p) => p.amount);
+      const proj = t.in + pending.filter((p) => p.type === 'in').reduce((s, p) => s + +p.amount, 0)
+        - t.out - pending.filter((p) => p.type === 'out').reduce((s, p) => s + +p.amount, 0);
+      if (proj < 0 && (await once(`fin:red:${month}`))) {
+        await toAll({ title: '⚠️ Attenzione al bilancio', body: `Con i pagamenti ancora da fare, ${monthIt(month)} rischia di chiudere a ${eur(proj)}.`, tag: 'fin-red' });
+      }
+    }
+
+    // Riepilogo del mese appena chiuso: il 1° del mese alle 9
+    if (today.endsWith('-01') && hour >= 9 && (await once(`fin:report:${prevMonth}`))) {
+      const t = totals(prevMonth);
+      const byCat: Record<number, number> = {};
+      for (const x of inMonth(prevMonth)) if (x.type === 'out' && x.category_id) byCat[x.category_id] = (byCat[x.category_id] || 0) + +x.amount;
+      const top = Object.entries(byCat).sort((a, b) => b[1] - a[1])[0];
+      const topCat = top ? fcats.find((c) => c.id === +top[0]) : null;
+      if (t.in || t.out) {
+        await toAll({
+          title: `📊 Il tuo ${monthIt(prevMonth)}`,
+          body: `Entrate ${eur(t.in)} · Uscite ${eur(t.out)} · ${t.in - t.out >= 0 ? 'Messo da parte' : 'Rosso di'} ${eur(Math.abs(t.in - t.out))}${topCat ? `\nSpesa più grande: ${topCat.icon} ${topCat.name} (${eur(top![1])})` : ''}`,
+          tag: 'fin-report',
+        });
+      }
+    }
+  }
+
   // pulizia dei registri (una volta al giorno, verso le 4)
   if (new Date(now).getUTCHours() === 4 && new Date(now).getUTCMinutes() < 5) {
-    await sb.from('notifications_sent').delete().lt('sent_at', new Date(Date.now() - 30 * DAY).toISOString());
+    await sb.from('notifications_sent').delete().lt('sent_at', new Date(Date.now() - 40 * DAY).toISOString()); // > 1 mese: gli avvisi mensili non ripartono
     await sb.from('activity').delete().eq('notified', true).lt('created_at', new Date(Date.now() - 30 * DAY).toISOString());
   }
   return json({ ok: true, sent, errors });

@@ -80,6 +80,11 @@ const S = {
   dietWeek: null,
   calMonth: null,
   calDay: null,
+  fin: { accounts: [], cats: [], tpls: [], tx: [] },
+  ftab: store.get('ftab', 'mese'),
+  fmonth: null, // 'YYYY-MM', null = mese corrente
+  facc: 'all',
+  ftype: 'out',
   channel: null,
 };
 
@@ -259,6 +264,15 @@ const loaders = {
   async cycle() {
     S.cycle = optional(await sb.from('cycle_log').select('*').order('start_day', { ascending: false }).limit(24));
   },
+  async fin() {
+    const [accounts, cats, tpls, tx] = await Promise.all([
+      sb.from('fin_accounts').select('*').eq('archived', false).order('sort').order('id'),
+      sb.from('fin_categories').select('*').eq('archived', false).order('type').order('sort').order('name'),
+      sb.from('fin_templates').select('*').eq('active', true).order('monthly', { ascending: false }).order('name'),
+      sb.from('fin_tx').select('*').order('day', { ascending: false }).order('id', { ascending: false }).limit(10000),
+    ]);
+    S.fin = { accounts: optional(accounts), cats: optional(cats), tpls: optional(tpls), tx: optional(tx) };
+  },
 };
 const reload = async (...names) => { await Promise.all(names.map((n) => loaders[n]())); render(); };
 
@@ -284,6 +298,7 @@ function subscribe() {
     .on('postgres_changes', { event: '*', schema: 'public', table: 'shopping_items' }, later('shopping'))
     .on('postgres_changes', { event: '*', schema: 'public', table: 'tasks' }, later('tasks'))
     .on('postgres_changes', { event: '*', schema: 'public', table: 'events' }, later('events'))
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'fin_tx' }, later('fin'))
     .subscribe();
 }
 
@@ -405,7 +420,7 @@ function render() {
   });
   const focus = document.activeElement?.id;
 
-  const views = { oggi: viewOggi, salute: viewSalute, spesa: viewSpesa, fare: viewFare, calendario: viewCalendario };
+  const views = { oggi: viewOggi, salute: viewSalute, spesa: viewSpesa, fare: viewFare, calendario: viewCalendario, soldi: viewSoldi };
   const view = (views[S.tab] || viewOggi)();
   app.innerHTML = `<div class="wrap">
       <div class="top"><span class="who">Ciao ${esc(S.profiles[S.user.id])}</span>
@@ -429,7 +444,7 @@ function nav() {
   const b = (id, ic, lbl, dot) => `<button class="${S.tab === id ? 'on' : ''}" data-act="tab" data-v="${id}">
       <span class="ic">${ic}</span>${lbl}${dot ? `<span class="dot">${dot}</span>` : ''}</button>`;
   return `<nav class="tabs"><div class="in">
-    ${b('oggi', '🏡', 'Oggi')}${b('salute', '💚', 'Salute')}${b('spesa', '🛒', 'Spesa', toBuy)}${b('fare', '📋', 'Da fare', late)}${b('calendario', '📅', 'Calendario', evToday)}
+    ${b('oggi', '🏡', 'Oggi')}${b('salute', '💚', 'Salute')}${b('spesa', '🛒', 'Spesa', toBuy)}${b('fare', '📋', 'Da fare', late)}${b('calendario', '📅', 'Agenda', evToday)}${b('soldi', '💰', 'Soldi', finPending(ymNow()).length)}
   </div></nav>`;
 }
 
@@ -516,6 +531,19 @@ function viewOggi() {
   out += `<div class="card" data-act="tab" data-v="spesa" style="cursor:pointer"><h2>🛒 Spesa</h2>
     ${toBuy.length ? `<b>${toBuy.length}</b> cose da prendere${left ? ` · <span class="badge orange">${left} rimaste dalla volta scorsa</span>` : ''}` : 'Lista vuota 🎉'}
     <div class="small muted" style="margin-top:4px">Tocca per aprire la lista →</div></div>`;
+
+  // Soldi
+  if (S.fin.accounts.length) {
+    const ft = finTotals(ymNow());
+    const pend = finPending(ymNow()).length;
+    const spent = spentByCat(ymNow());
+    const over = ofType('out').filter((c) => +c.budget > 0 && (spent[c.id] || 0) >= c.budget * 0.8);
+    out += `<div class="card" data-act="tab" data-v="soldi" style="cursor:pointer"><h2>💰 ${monthName(ymNow(), { month: 'long' })}</h2>
+      Entrate <b class="amt in">${eur(ft.entrate)}</b> · Uscite <b class="amt out">${eur(ft.uscite)}</b>
+      ${pend ? `<div style="margin-top:6px"><span class="badge orange">${pend} da confermare</span></div>` : ''}
+      ${over.map((c) => `<div class="small" style="margin-top:4px;color:${(spent[c.id] || 0) >= c.budget ? 'var(--red)' : 'var(--orange)'}">${c.icon} ${esc(c.name)}: ${eur(spent[c.id] || 0)} su ${eur(c.budget)}</div>`).join('')}
+      <div class="small muted" style="margin-top:4px">Tocca per segnare una spesa →</div></div>`;
+  }
 
   // Da fare
   const soon = ymd(addDays(now, 3));
@@ -1010,6 +1038,334 @@ function parseLine(line) {
   return { day: ymd(date), time: h !== undefined ? `${pad(h)}:${mi}` : null, title: title.slice(0, 120), who };
 }
 
+// ---------- SOLDI (finanze di famiglia) ----------
+const eur = (n) => Number(n || 0).toLocaleString('it-IT', { style: 'currency', currency: 'EUR' });
+const ymNow = () => ymd(new Date()).slice(0, 7);
+const addMonths = (m, n) => { const d = new Date(+m.slice(0, 4), +m.slice(5, 7) - 1 + n, 1); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}`; };
+const monthName = (m, opts = { month: 'long', year: 'numeric' }) => new Date(+m.slice(0, 4), +m.slice(5, 7) - 1, 1).toLocaleDateString('it-IT', opts);
+const fCat = (id) => S.fin.cats.find((c) => c.id === id);
+const fAcc = (id) => S.fin.accounts.find((a) => a.id === id);
+const catLbl = (id) => { const c = fCat(id); return c ? `${c.icon} ${c.name}` : '📦 Senza categoria'; };
+const accLbl = (id) => { const a = fAcc(id); return a ? `${a.icon} ${a.name}` : '—'; };
+const myAccount = () => (S.fin.accounts.find((a) => a.owner === S.user.id) || S.fin.accounts[0])?.id;
+const fMonth = () => S.fmonth || ymNow();
+
+// Movimenti di un mese (giroconti esclusi dai totali); acc = 'all' o id di un conto
+function finMonthTx(month, acc = 'all') {
+  return S.fin.tx.filter((t) => t.day.startsWith(month) && (acc === 'all' || t.account_id === acc || t.to_account_id === acc));
+}
+function finTotals(month, acc = 'all') {
+  let entrate = 0, uscite = 0;
+  for (const t of finMonthTx(month, acc)) {
+    if (t.type === 'in') entrate += +t.amount;
+    else if (t.type === 'out') uscite += +t.amount;
+  }
+  return { entrate, uscite, saldo: entrate - uscite };
+}
+function finBalance(accId) {
+  const a = fAcc(accId);
+  let b = +(a?.initial_balance || 0);
+  for (const t of S.fin.tx) {
+    if (t.type === 'in' && t.account_id === accId) b += +t.amount;
+    if (t.type === 'out' && t.account_id === accId) b -= +t.amount;
+    if (t.type === 'transfer') { if (t.account_id === accId) b -= +t.amount; if (t.to_account_id === accId) b += +t.amount; }
+  }
+  return b;
+}
+function spentByCat(month) {
+  const m = {};
+  for (const t of finMonthTx(month)) if (t.type === 'out') m[t.category_id] = (m[t.category_id] || 0) + +t.amount;
+  return m;
+}
+const lastOfTpl = (id) => S.fin.tx.find((t) => t.template_id === id);
+// Ricorrenti mensili non ancora confermati in quel mese (solo mesi passati o corrente)
+function finPending(month) {
+  if (!S.user || month > ymNow()) return [];
+  return S.fin.tpls.filter((p) => p.monthly && !S.fin.tx.some((t) => t.template_id === p.id && t.day.startsWith(month)));
+}
+const ofType = (type) => S.fin.cats.filter((c) => c.type === type);
+function catOptions(type, selected) {
+  const cats = ofType(type);
+  const groups = [...new Set(cats.map((c) => c.grp || ''))];
+  return groups.map((g) => {
+    const opts = cats.filter((c) => (c.grp || '') === g).map((c) => `<option value="${c.id}" ${c.id === selected ? 'selected' : ''}>${c.icon} ${esc(c.name)}</option>`).join('');
+    return g ? `<optgroup label="${esc(g)}">${opts}</optgroup>` : opts;
+  }).join('');
+}
+const accOptions = (selected) => S.fin.accounts.map((a) => `<option value="${a.id}" ${a.id === selected ? 'selected' : ''}>${a.icon} ${esc(a.name)}</option>`).join('');
+
+function finHeader() {
+  const m = fMonth();
+  const chips = [['all', '👨‍👩‍👧 Tutti insieme'], ...S.fin.accounts.map((a) => [a.id, `${a.icon} ${a.name}`])].map(([k, l]) =>
+    `<button class="chip ${S.facc === k ? 'on' : ''}" data-act="facc" data-v="${k}">${esc(l)}</button>`).join('');
+  return `<div class="cal-h" style="margin:8px 0 0"><button class="x" data-act="fmonth" data-v="-1" aria-label="Mese precedente">‹</button>
+      <b style="text-transform:capitalize;font-size:18px">${monthName(m)}</b>
+      <button class="x" data-act="fmonth" data-v="1" aria-label="Mese successivo" ${m >= ymNow() ? 'disabled style="opacity:.3"' : ''}>›</button></div>
+    <div class="chips scroll-x">${chips}</div>`;
+}
+
+function viewSoldi() {
+  if (!S.fin.accounts.length) return '<h1>💰 Soldi</h1><div class="card info">Sto preparando i conti… se resta così, chiudi e riapri l\'app.</div>';
+  const tabs = [['mese', 'Mese'], ['movimenti', 'Movimenti'], ['report', 'Report'], ['impostazioni', 'Impostazioni']];
+  const seg = `<div class="seg">${tabs.map(([k, l]) => `<button class="${S.ftab === k ? 'on' : ''}" data-act="ftab" data-v="${k}">${l}</button>`).join('')}</div>`;
+  const sub = { mese: viewFinMese, movimenti: viewFinMovimenti, report: viewFinReport, impostazioni: viewFinImpostazioni }[S.ftab] || viewFinMese;
+  return `<h1>💰 Soldi</h1><div class="small muted">Bilancio di famiglia · lo vedete tutti e due</div>${seg}${sub()}`;
+}
+
+function finStats(month, acc) {
+  const t = finTotals(month, acc);
+  const risp = t.entrate > 0 ? Math.round((t.saldo / t.entrate) * 100) : null;
+  return `<div class="card"><div class="stats">
+      <div class="stat"><b class="amt in">${eur(t.entrate)}</b><span>entrate</span></div>
+      <div class="stat"><b class="amt out">${eur(t.uscite)}</b><span>uscite</span></div>
+      <div class="stat"><b style="color:${t.saldo >= 0 ? 'var(--green)' : 'var(--red)'}">${eur(t.saldo)}</b><span>${risp !== null && t.saldo > 0 ? `messo da parte (${risp}%)` : 'saldo del mese'}</span></div>
+    </div>${acc !== 'all' ? `<p class="small muted" style="margin:8px 0 0">Saldo attuale del conto: <b>${eur(finBalance(acc))}</b></p>` : ''}</div>`;
+}
+
+function finAddForm() {
+  const t = S.ftype;
+  const recent = {};
+  S.fin.tx.slice(0, 200).filter((x) => x.type === t && x.category_id).forEach((x) => { recent[x.category_id] = (recent[x.category_id] || 0) + 1; });
+  const top = Object.entries(recent).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([id]) => fCat(+id)).filter(Boolean);
+  const types = [['out', '➖ Uscita'], ['in', '➕ Entrata'], ['transfer', '🔁 Giroconto']];
+  return `<form class="card" data-form="fin-add"><h2>Nuovo movimento</h2>
+    <div class="seg" style="margin:0 0 10px">${types.map(([k, l]) => `<button type="button" class="${t === k ? 'on' : ''}" data-act="ftype" data-v="${k}">${l}</button>`).join('')}</div>
+    <input id="f-amount" name="amount" class="big-amount" inputmode="decimal" placeholder="0,00 €" required autocomplete="off">
+    ${t === 'transfer' ? `
+      <div class="row" style="margin-top:8px">
+        <div><label class="f" for="f-acc">Da</label><select id="f-acc" name="account">${accOptions(myAccount())}</select></div>
+        <div><label class="f" for="f-to">A</label><select id="f-to" name="to">${accOptions(S.fin.accounts.find((a) => a.id !== myAccount())?.id)}</select></div>
+      </div>
+      <p class="small muted" style="margin:6px 0 0">Prelievo al bancomat: da "Conto" a "💵 Contanti". Non conta come spesa: le spese le segni dopo, una per una, "pagate con Contanti".</p>` : `
+      ${top.length ? `<div class="chips" style="margin-top:8px">${top.map((c) => `<button type="button" class="chip" data-act="fcat" data-v="${c.id}">${c.icon} ${esc(c.name)}</button>`).join('')}</div>` : ''}
+      <label class="f" for="f-cat">Categoria</label>
+      <select id="f-cat" name="category" required><option value="">Scegli…</option>${catOptions(t)}</select>
+      <div class="row" style="margin-top:8px">
+        <div><label class="f" for="f-acc">${t === 'in' ? 'Su quale conto / chi' : 'Chi ha pagato, con cosa'}</label><select id="f-acc" name="account">${accOptions(myAccount())}</select></div>
+        <div><label class="f" for="f-day">Giorno</label><input id="f-day" name="day" type="date" value="${ymd(new Date())}"></div>
+      </div>`}
+    <input id="f-note" name="note" placeholder="Nota (facoltativa), es. Esselunga, farmacia…" maxlength="200" style="margin-top:8px" autocomplete="off">
+    <p style="margin:12px 0 0"><button class="btn full">Salva</button></p>
+    ${t === 'out' ? '<p class="small muted" style="margin:8px 0 0">💡 Puoi segnare anche una spesa fatta dall’altro: scegli il conto di chi ha pagato. Pagato in contanti? Scegli 💵 Contanti.</p>' : ''}
+    ${t === 'in' ? '<p class="small muted" style="margin:8px 0 0">💡 Soldi in contanti (es. un regalo)? Scegli 💵 Contanti.</p>' : ''}
+  </form>`;
+}
+
+function finPendingCard(month) {
+  const list = finPending(month);
+  if (!list.length) return '';
+  return `<div class="card warn"><h2>✋ Da confermare a ${monthName(month, { month: 'long' })}</h2>
+    <p class="small" style="margin:0 0 8px">Controlla l'importo e dai l'ok: solo allora diventa un movimento.</p>
+    ${list.map((p) => {
+      const last = lastOfTpl(p.id);
+      const amt = p.amount ?? last?.amount ?? '';
+      const day = month === ymNow() ? ymd(new Date()) : `${month}-${pad(Math.min(p.day_of_month || 1, 28))}`;
+      return `<form class="pend" data-form="fin-confirm" data-tpl="${p.id}">
+        <div class="title"><b>${catLbl(p.category_id).split(' ')[0]} ${esc(p.name)}</b> <span class="badge ${p.type === 'in' ? '' : 'orange'}">${p.type === 'in' ? 'entrata' : 'uscita'}</span></div>
+        <div class="row" style="margin-top:6px">
+          <input name="amount" inputmode="decimal" placeholder="importo €" value="${amt ? String(amt).replace('.', ',') : ''}" required style="flex:1 1 90px">
+          <select name="account" style="flex:1 1 120px">${accOptions(p.account_id || last?.account_id || myAccount())}</select>
+          <input type="hidden" name="day" value="${day}">
+          <button class="btn" aria-label="Conferma">✓</button>
+        </div></form>`;
+    }).join('')}</div>`;
+}
+
+function finIrregularCard() {
+  const list = S.fin.tpls.filter((p) => !p.monthly);
+  if (!list.length) return '';
+  return `<div class="card"><details><summary>🧾 Bollette e pagamenti senza data fissa</summary>
+    <p class="small muted">Quando arriva, tocca e scrivi l'importo.</p>
+    ${list.map((p) => {
+      const last = lastOfTpl(p.id);
+      return `<form class="pend" data-form="fin-confirm" data-tpl="${p.id}">
+        <div class="title"><b>${catLbl(p.category_id).split(' ')[0]} ${esc(p.name)}</b>
+          <span class="small muted">${last ? `ultima: ${fmtDay(last.day)} · ${eur(last.amount)}` : 'mai registrata'}</span></div>
+        <div class="row" style="margin-top:6px">
+          <input name="amount" inputmode="decimal" placeholder="importo €" required style="flex:1 1 90px">
+          <select name="account" style="flex:1 1 120px">${accOptions(p.account_id || last?.account_id || myAccount())}</select>
+          <input type="hidden" name="day" value="${ymd(new Date())}">
+          <button class="btn" aria-label="Registra">✓</button>
+        </div></form>`;
+    }).join('')}</details></div>`;
+}
+
+function budgetBars(month) {
+  const spent = spentByCat(month);
+  const withB = ofType('out').filter((c) => +c.budget > 0);
+  if (!withB.length) return `<div class="card info small">🎯 Nessun budget impostato. Mettili in <b>Impostazioni</b> (es. Spesa alimentare 600 €): ti avviso all'80% e quando lo superate.</div>`;
+  return `<div class="card"><h2>🎯 Budget del mese</h2>${withB.map((c) => {
+    const s = spent[c.id] || 0, pct = s / c.budget;
+    const col = pct >= 1 ? 'var(--red)' : pct >= 0.8 ? 'var(--orange)' : 'var(--green)';
+    return `<div class="bud"><div class="bud-h"><span>${c.icon} ${esc(c.name)}</span><span><b style="color:${col}">${eur(s)}</b> <span class="muted">/ ${eur(c.budget)}</span></span></div>
+      <div class="bar"><i style="width:${Math.min(pct, 1) * 100}%;background:${col}"></i></div></div>`;
+  }).join('')}</div>`;
+}
+
+function txRow(t) {
+  const sign = t.type === 'in' ? '+' : t.type === 'out' ? '−' : '';
+  const title = t.type === 'transfer' ? `🔁 ${accLbl(t.account_id)} → ${accLbl(t.to_account_id)}` : catLbl(t.category_id);
+  const who = t.created_by ? nameOf(t.created_by) : 'Claude';
+  return `<li class="item"><div class="main" data-act="ftx-edit" data-v="${t.id}"><div class="title">${title}</div>
+      <div class="meta">${t.type !== 'transfer' ? `${accLbl(t.account_id)} · ` : ''}${fmtDay(t.day)}${t.note ? ' · ' + esc(t.note) : ''} · ${esc(who)}</div></div>
+    <b class="amt ${t.type}">${sign}${eur(t.amount)}</b>
+    <button class="x" data-act="ftx-del" data-v="${t.id}" aria-label="Elimina">✕</button></li>`;
+}
+
+function viewFinMese() {
+  const m = fMonth();
+  const last = finMonthTx(m, S.facc).slice(0, 5);
+  return `${finHeader()}${finStats(m, S.facc)}
+    ${m === ymNow() ? finAddForm() : ''}
+    ${finPendingCard(m)}
+    ${m === ymNow() ? finIrregularCard() : ''}
+    ${S.facc === 'all' ? budgetBars(m) : ''}
+    <div class="card"><h2>Ultimi movimenti</h2>${last.length ? `<ul class="list">${last.map(txRow).join('')}</ul>
+      <p style="margin:8px 0 0"><button class="btn ghost" data-act="ftab" data-v="movimenti">Vedi tutti</button></p>` : '<span class="muted">Nessun movimento in questo mese.</span>'}</div>`;
+}
+
+function viewFinMovimenti() {
+  const m = fMonth();
+  const list = finMonthTx(m, S.facc);
+  const byDay = {};
+  list.forEach((t) => (byDay[t.day] ||= []).push(t));
+  return `${finHeader()}${finStats(m, S.facc)}
+    <div class="card">${list.length ? Object.entries(byDay).map(([d, arr]) => `<h3 style="text-transform:capitalize">${fmtLong(d)}</h3><ul class="list">${arr.map(txRow).join('')}</ul>`).join('')
+      : '<span class="muted">Nessun movimento in questo mese.</span>'}
+    <p class="small muted" style="margin:10px 0 0">Tocca un movimento per correggere importo o nota.</p></div>`;
+}
+
+const PALETTE = ['#2f7d62', '#d9822b', '#3f6fb5', '#c2452d', '#8a5cb8', '#2a9aa3', '#b8a12e', '#7a8b5c', '#c0608f', '#6b7671'];
+function donut(parts, total) {
+  if (!total) return '';
+  let a = -Math.PI / 2;
+  const R = 70, r = 44, cx = 90, cy = 90;
+  const segs = parts.map((p, i) => {
+    const ang = (p.v / total) * Math.PI * 2;
+    if (ang >= Math.PI * 2 - 1e-6) return `<circle cx="${cx}" cy="${cy}" r="${(R + r) / 2}" fill="none" stroke="${PALETTE[i % PALETTE.length]}" stroke-width="${R - r}"/>`;
+    const x1 = cx + R * Math.cos(a), y1 = cy + R * Math.sin(a), x2 = cx + R * Math.cos(a + ang), y2 = cy + R * Math.sin(a + ang);
+    const x3 = cx + r * Math.cos(a + ang), y3 = cy + r * Math.sin(a + ang), x4 = cx + r * Math.cos(a), y4 = cy + r * Math.sin(a);
+    const big = ang > Math.PI ? 1 : 0;
+    a += ang;
+    return `<path d="M${x1},${y1} A${R},${R} 0 ${big} 1 ${x2},${y2} L${x3},${y3} A${r},${r} 0 ${big} 0 ${x4},${y4} Z" fill="${PALETTE[i % PALETTE.length]}"/>`;
+  }).join('');
+  return `<svg viewBox="0 0 180 180" class="donut" role="img" aria-label="Uscite per categoria">${segs}
+    <text x="90" y="86" text-anchor="middle" class="d-lbl">uscite</text><text x="90" y="106" text-anchor="middle" class="d-val">${eur(total).replace(/,\d\d/, '')}</text></svg>`;
+}
+
+function monthBars(endMonth, n = 12) {
+  const months = Array.from({ length: n }, (_, i) => addMonths(endMonth, i - n + 1));
+  const data = months.map((m) => ({ m, ...finTotals(m) }));
+  const max = Math.max(1, ...data.map((d) => Math.max(d.entrate, d.uscite)));
+  const W = 600, H = 220, P = { l: 8, r: 8, t: 10, b: 30 };
+  const bw = (W - P.l - P.r) / n;
+  const y = (v) => P.t + (H - P.t - P.b) * (1 - v / max);
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Entrate e uscite degli ultimi mesi">
+    ${data.map((d, i) => {
+      const x = P.l + i * bw;
+      return `<rect x="${x + bw * 0.12}" y="${y(d.entrate)}" width="${bw * 0.36}" height="${H - P.b - y(d.entrate)}" rx="3" fill="var(--green)"><title>${monthName(d.m)}: entrate ${eur(d.entrate)}</title></rect>
+        <rect x="${x + bw * 0.52}" y="${y(d.uscite)}" width="${bw * 0.36}" height="${H - P.b - y(d.uscite)}" rx="3" fill="var(--orange)"><title>${monthName(d.m)}: uscite ${eur(d.uscite)}</title></rect>
+        <text x="${x + bw / 2}" y="${H - 10}" text-anchor="middle">${monthName(d.m, { month: 'narrow' })}</text>`;
+    }).join('')}
+  </svg>`;
+}
+
+function viewFinReport() {
+  const m = fMonth(), prev = addMonths(m, -1);
+  const spent = spentByCat(m), spentPrev = spentByCat(prev);
+  const tot = finTotals(m);
+  const parts = Object.entries(spent).map(([id, v]) => ({ id: +id, v })).sort((a, b) => b.v - a.v);
+  const shown = parts.slice(0, 7);
+  if (parts.length > 7) shown.push({ id: -1, v: parts.slice(7).reduce((s, p) => s + p.v, 0) });
+  const legend = shown.map((p, i) => `<li><i style="background:${PALETTE[i % PALETTE.length]}"></i>${p.id === -1 ? 'Altre categorie' : catLbl(p.id)}
+      <b>${eur(p.v)}</b> <span class="muted">${Math.round((p.v / tot.uscite) * 100)}%</span></li>`).join('');
+  const changes = [...new Set([...Object.keys(spent), ...Object.keys(spentPrev)])].map((id) => ({ id: +id, now: spent[id] || 0, before: spentPrev[id] || 0 }))
+    .filter((c) => Math.abs(c.now - c.before) >= 10).sort((a, b) => Math.abs(b.now - b.before) - Math.abs(a.now - a.before)).slice(0, 6);
+  const top = finMonthTx(m).filter((t) => t.type === 'out').sort((a, b) => b.amount - a.amount).slice(0, 5);
+  const last12 = Array.from({ length: 12 }, (_, i) => finTotals(addMonths(m, -i)));
+  const months = last12.filter((t) => t.entrate || t.uscite);
+  const avg = (k) => (months.length ? months.reduce((s, t) => s + t[k], 0) / months.length : 0);
+  const totalNow = S.fin.accounts.reduce((s, a) => s + finBalance(a.id), 0);
+
+  return `${finHeader()}${finStats(m, 'all')}
+    <div class="card"><h2>Dove vanno i soldi</h2>${tot.uscite ? `<div class="donut-wrap">${donut(shown, tot.uscite)}<ul class="legend">${legend}</ul></div>` : '<span class="muted">Nessuna uscita in questo mese.</span>'}</div>
+    ${changes.length ? `<div class="card"><h2>Rispetto a ${monthName(prev, { month: 'long' })}</h2><ul class="list">${changes.map((c) => {
+      const d = c.now - c.before, pct = c.before ? Math.round((d / c.before) * 100) : null;
+      return `<li class="item"><div class="main"><div class="title">${catLbl(c.id)}</div><div class="meta">${eur(c.before)} → ${eur(c.now)}</div></div>
+        <b style="color:${d > 0 ? 'var(--red)' : 'var(--green)'}">${d > 0 ? '+' : '−'}${eur(Math.abs(d))}${pct !== null ? ` (${d > 0 ? '+' : ''}${pct}%)` : ''}</b></li>`;
+    }).join('')}</ul></div>` : ''}
+    ${top.length ? `<div class="card"><h2>Le spese più grosse</h2><ul class="list">${top.map(txRow).join('')}</ul></div>` : ''}
+    <div class="card"><h2>Ultimi 12 mesi</h2>${monthBars(m)}
+      <div class="small muted" style="margin-top:6px"><i class="lg" style="background:var(--green)"></i> entrate &nbsp; <i class="lg" style="background:var(--orange)"></i> uscite</div>
+      ${months.length ? `<p class="small" style="margin:8px 0 0">In media al mese: entrate <b>${eur(avg('entrate'))}</b>, uscite <b>${eur(avg('uscite'))}</b>.</p>` : ''}</div>
+    <div class="card"><h2>Saldo dei conti oggi</h2><ul class="list">${S.fin.accounts.map((a) => `<li class="item"><div class="main"><div class="title">${a.icon} ${esc(a.name)}</div></div><b>${eur(finBalance(a.id))}</b></li>`).join('')}
+      <li class="item"><div class="main"><div class="title"><b>Totale famiglia</b></div></div><b>${eur(totalNow)}</b></li></ul>
+      <p class="small muted" style="margin:8px 0 0">Per avere i saldi giusti, metti il saldo di partenza di ogni conto in Impostazioni.</p></div>
+    <div class="card"><h2>📥 Scarica in Excel</h2><div class="row">
+      <button class="btn ghost" data-act="fexport" data-v="month">${monthName(m, { month: 'long' })}</button>
+      <button class="btn ghost" data-act="fexport" data-v="year">Tutto il ${m.slice(0, 4)}</button></div></div>`;
+}
+
+function viewFinImpostazioni() {
+  const outCats = ofType('out'), inCats = ofType('in');
+  return `<form class="card" data-form="fin-budgets"><h2>🎯 Budget mensili</h2>
+      <p class="small muted" style="margin:0 0 8px">Lascia vuoto dove non serve. Vi avviso all'80% e quando lo superate.</p>
+      <table>${outCats.map((c) => `<tr><td>${c.icon} ${esc(c.name)}</td><td style="width:110px"><input name="b${c.id}" id="fb-${c.id}" inputmode="decimal" placeholder="—" value="${c.budget != null ? String(c.budget).replace('.', ',') : ''}" data-fresh="1"></td></tr>`).join('')}</table>
+      <p style="margin:12px 0 0"><button class="btn">Salva i budget</button></p></form>
+
+    <form class="card" data-form="fin-accounts"><h2>🏦 Conti</h2>
+      <p class="small muted" style="margin:0 0 8px">Saldo di partenza = quanto c'era sul conto il giorno in cui avete iniziato a segnare.</p>
+      <table>${S.fin.accounts.map((a) => `<tr><td>${a.icon} ${esc(a.name)}</td><td style="width:120px"><input name="ib${a.id}" id="fa-${a.id}" inputmode="decimal" value="${String(a.initial_balance).replace('.', ',')}" data-fresh="1"></td></tr>`).join('')}</table>
+      <div class="row" style="margin-top:10px"><input id="fa-new" name="newname" placeholder="Nuovo conto, es. Libretto bimbi" maxlength="40"><button class="btn">Salva</button></div></form>
+
+    <div class="card"><h2>🔁 Ricorrenti</h2>
+      <p class="small muted" style="margin:0 0 8px"><b>Ogni mese</b>: l'app li propone e voi date l'ok. <b>Senza data</b>: stanno nella lista "Bollette e pagamenti" e li registrate quando arrivano.</p>
+      <ul class="list">${S.fin.tpls.map((p) => `<li class="item"><div class="main"><div class="title">${catLbl(p.category_id).split(' ')[0]} ${esc(p.name)}</div>
+        <div class="meta">${p.monthly ? 'ogni mese' : 'senza data fissa'} · ${p.type === 'in' ? 'entrata' : 'uscita'}${p.amount ? ' · ' + eur(p.amount) : ''}</div></div>
+        <button class="x" data-act="ftpl-del" data-v="${p.id}" aria-label="Elimina">✕</button></li>`).join('')}</ul>
+      <form data-form="fin-tpl" style="margin-top:12px;border-top:1px solid var(--line);padding-top:12px">
+        <input id="ft-name" name="name" placeholder="Nuovo ricorrente, es. Assicurazione auto" maxlength="60" required>
+        <div class="row" style="margin-top:8px">
+          <select id="ft-type" name="type"><option value="out">Uscita</option><option value="in">Entrata</option></select>
+          <select id="ft-cat" name="category" required>${catOptions('out')}<optgroup label="Entrate">${inCats.map((c) => `<option value="${c.id}">${c.icon} ${esc(c.name)}</option>`).join('')}</optgroup></select>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <select id="ft-monthly" name="monthly"><option value="1">Ogni mese</option><option value="">Senza data fissa</option></select>
+          <input id="ft-amount" name="amount" inputmode="decimal" placeholder="importo (facoltativo)">
+        </div>
+        <p style="margin:10px 0 0"><button class="btn">Aggiungi</button></p></form></div>
+
+    <form class="card" data-form="fin-cat"><h2>🏷️ Nuova categoria</h2>
+      <div class="row"><select id="fc-type" name="type" style="flex:0 0 110px"><option value="out">Uscita</option><option value="in">Entrata</option></select>
+        <input id="fc-icon" name="icon" placeholder="🙂" maxlength="4" style="flex:0 0 60px"><input id="fc-name" name="name" placeholder="Nome" maxlength="40" required></div>
+      <p style="margin:10px 0 0"><button class="btn ghost">Aggiungi</button></p>
+      <details style="margin-top:10px"><summary>Togli una categoria</summary><div class="chips">${[...outCats, ...inCats].map((c) =>
+        `<button type="button" class="chip" data-act="fcat-del" data-v="${c.id}">${c.icon} ${esc(c.name)} ✕</button>`).join('')}</div></details></form>`;
+}
+
+function finCsv(month, year) {
+  const rows = S.fin.tx.filter((t) => (month ? t.day.startsWith(month) : t.day.startsWith(year))).slice().reverse();
+  const n = (v) => String(v).replace('.', ',');
+  const q = (s) => `"${String(s ?? '').replace(/"/g, '""')}"`;
+  const head = ['Data', 'Tipo', 'Categoria', 'Gruppo', 'Conto', 'Verso conto', 'Importo', 'Nota', 'Inserito da'];
+  const lines = rows.map((t) => {
+    const c = fCat(t.category_id);
+    return [t.day.split('-').reverse().join('/'), { in: 'Entrata', out: 'Uscita', transfer: 'Giroconto' }[t.type], c?.name || '', c?.grp || '', fAcc(t.account_id)?.name || '',
+      fAcc(t.to_account_id)?.name || '', n(t.type === 'out' ? -t.amount : t.amount), t.note || '', t.created_by ? S.profiles[t.created_by] || '' : 'Claude'].map((v, i) => (i === 6 ? v : q(v))).join(';');
+  });
+  return '﻿' + [head.join(';'), ...lines].join('\r\n');
+}
+function saveFile(name, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
 // ---------- azioni ----------
 async function saveDiary(day, patch) {
   const cur = S.diary.find((x) => x.day === day) || {};
@@ -1121,6 +1477,48 @@ app.addEventListener('click', async (e) => {
         break;
       }
       case 'diet-shop': await addDietShopping(); break;
+
+      // Soldi
+      case 'ftab': S.ftab = v; store.set('ftab', v); render(); window.scrollTo(0, 0); break;
+      case 'fmonth': { const m = addMonths(fMonth(), +v); S.fmonth = m >= ymNow() ? null : m; render(); break; }
+      case 'facc': S.facc = v === 'all' ? 'all' : +v; render(); break;
+      case 'ftype': S.ftype = v; render(); break;
+      case 'fcat': { const s = document.getElementById('f-cat'); if (s) s.value = v; break; }
+      case 'ftx-del':
+        if (!confirm('Eliminare questo movimento?')) return;
+        check(await sb.from('fin_tx').delete().eq('id', +v));
+        await reload('fin');
+        break;
+      case 'ftx-edit': {
+        const t = S.fin.tx.find((x) => x.id === +v);
+        if (!t) return;
+        const a = prompt('Importo (€)', String(t.amount).replace('.', ','));
+        if (a === null) return;
+        const amount = num(a);
+        if (!amount || amount <= 0) { toast('Importo non valido'); return; }
+        const note = prompt('Nota', t.note || '');
+        check(await sb.from('fin_tx').update({ amount, note: note === null ? t.note : note.trim() || null }).eq('id', t.id));
+        await reload('fin');
+        toast('Movimento aggiornato');
+        break;
+      }
+      case 'ftpl-del':
+        if (!confirm('Togliere questo ricorrente? I movimenti già registrati restano.')) return;
+        check(await sb.from('fin_templates').update({ active: false }).eq('id', +v));
+        await reload('fin');
+        break;
+      case 'fcat-del':
+        if (!confirm('Togliere questa categoria? I movimenti già registrati restano.')) return;
+        check(await sb.from('fin_categories').update({ archived: true }).eq('id', +v));
+        await reload('fin');
+        break;
+      case 'fexport': {
+        const m = fMonth();
+        if (v === 'month') saveFile(`bilancio-${m}.csv`, finCsv(m), 'text/csv;charset=utf-8');
+        else saveFile(`bilancio-${m.slice(0, 4)}.csv`, finCsv(null, m.slice(0, 4)), 'text/csv;charset=utf-8');
+        toast('File scaricato: si apre con Excel o Numbers');
+        break;
+      }
       case 'quick':
         check(await sb.from('shopping_items').insert({ name: v, category: el.dataset.c, week_start: ymd(shopWeek()) }));
         toast(`Aggiunto: ${v}`);
@@ -1250,6 +1648,71 @@ app.addEventListener('submit', async (e) => {
         toast(`Aggiunti ${ok.length} impegni${ok.length < lines.length ? ` · ${lines.length - ok.length === 1 ? '1 riga non capita' : (lines.length - ok.length) + ' righe non capite'}` : ''}`);
         break;
       }
+      // Soldi
+      case 'fin-add': {
+        const amount = num(fd.amount);
+        if (!amount || amount <= 0) { toast('Scrivi un importo, es. 45,50'); break; }
+        const row = { type: S.ftype, amount, account_id: +fd.account, note: fd.note?.trim() || null };
+        if (S.ftype === 'transfer') {
+          if (fd.to === fd.account) { toast('Scegli due conti diversi'); break; }
+          Object.assign(row, { to_account_id: +fd.to, day: ymd(new Date()) });
+        } else {
+          if (!fd.category) { toast('Scegli la categoria'); break; }
+          Object.assign(row, { category_id: +fd.category, day: fd.day || ymd(new Date()) });
+        }
+        check(await sb.from('fin_tx').insert(row));
+        form.reset();
+        await reload('fin');
+        toast(S.ftype === 'in' ? 'Entrata salvata 💚' : S.ftype === 'out' ? 'Uscita salvata' : 'Giroconto salvato');
+        break;
+      }
+      case 'fin-confirm': {
+        const p = S.fin.tpls.find((x) => x.id === +form.dataset.tpl);
+        const amount = num(fd.amount);
+        if (!p || !amount || amount <= 0) { toast('Scrivi l\'importo'); break; }
+        check(await sb.from('fin_tx').insert({ type: p.type, amount, day: fd.day, account_id: +fd.account, category_id: p.category_id, template_id: p.id, note: p.name }));
+        check(await sb.from('fin_templates').update({ amount, account_id: +fd.account }).eq('id', p.id));
+        await reload('fin');
+        toast(`${p.name}: registrato ✓`);
+        break;
+      }
+      case 'fin-budgets': {
+        const changes = ofType('out').map((c) => {
+          const raw = String(fd[`b${c.id}`] ?? '').trim();
+          const val = raw ? num(raw) : null;
+          return { c, val: val !== null && val >= 0 ? val : null };
+        }).filter(({ c, val }) => (c.budget == null ? null : +c.budget) !== val);
+        for (const { c, val } of changes) check(await sb.from('fin_categories').update({ budget: val }).eq('id', c.id));
+        await reload('fin');
+        toast(changes.length ? 'Budget salvati 🎯' : 'Nessuna modifica');
+        break;
+      }
+      case 'fin-accounts': {
+        for (const a of S.fin.accounts) {
+          const v = num(fd[`ib${a.id}`] ?? '0') ?? 0;
+          if (v !== +a.initial_balance) check(await sb.from('fin_accounts').update({ initial_balance: v }).eq('id', a.id));
+        }
+        if (fd.newname?.trim()) check(await sb.from('fin_accounts').insert({ name: fd.newname.trim(), icon: '🏦', sort: S.fin.accounts.length + 1 }));
+        await reload('fin');
+        toast('Conti salvati');
+        break;
+      }
+      case 'fin-tpl': {
+        const cat = fCat(+fd.category);
+        const amount = fd.amount ? num(fd.amount) : null;
+        check(await sb.from('fin_templates').insert({ name: fd.name.trim(), type: cat?.type || fd.type, category_id: +fd.category, monthly: !!fd.monthly, amount: amount && amount > 0 ? amount : null }));
+        form.reset();
+        await reload('fin');
+        toast('Ricorrente aggiunto');
+        break;
+      }
+      case 'fin-cat':
+        check(await sb.from('fin_categories').insert({ type: fd.type, name: fd.name.trim(), icon: fd.icon?.trim() || '📦', sort: 98 }));
+        form.reset();
+        await reload('fin');
+        toast('Categoria aggiunta');
+        break;
+
       case 'rem-save': {
         const reminders = { before: +fd.before || 60, allday: fd.allday === 'mattina' ? 'mattina' : 'sera', alldayTime: fd.alldayTime || '20:00', rif: fd.rif || '' };
         check(await sb.from('user_settings').upsert({ user_id: S.user.id, follows_diet: S.mine.follows_diet, height_cm: S.mine.height_cm, goal_kg: S.mine.goal_kg, reminders }));
