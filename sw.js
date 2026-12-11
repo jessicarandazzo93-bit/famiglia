@@ -1,5 +1,5 @@
 ﻿// Network-first: gli aggiornamenti arrivano subito, la cache serve solo offline.
-const CACHE = 'famiglia-v15';
+const CACHE = 'famiglia-v16';
 const SHELL = ['./', './index.html', './styles.css', './app.js', './config.js', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {

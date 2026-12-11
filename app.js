@@ -1148,7 +1148,7 @@ function finAddForm() {
       </div>`}
     <input id="f-note" name="note" placeholder="Nota (facoltativa), es. Esselunga, farmacia…" maxlength="200" style="margin-top:8px" autocomplete="off">
     ${t === 'out' ? `<details style="margin-top:8px"><summary>🤝 Hai pagato anche per altri? (es. regalo di gruppo)</summary>
-      <label class="f" for="f-adv">Di questo importo, quanto ti devono ridare? (€)</label>
+      <label class="f" for="f-adv">Di questo importo, quanto ti devono ridare? (€) Se è tutto per altri, scrivi tutto l’importo.</label>
       <input id="f-adv" name="advance" inputmode="decimal" placeholder="es. 60" autocomplete="off">
       <p class="small muted" style="margin:6px 0 0">Nella spesa conta solo la tua parte; il resto va in "🤝 Da farsi ridare" finché non te lo restituiscono.</p></details>` : ''}
     <p style="margin:12px 0 0"><button class="btn full">Salva</button></p>
@@ -1700,9 +1700,11 @@ app.addEventListener('submit', async (e) => {
         // Pagato anche per altri: nella spesa va solo la mia parte, il resto è un credito "da farsi ridare"
         const adv = S.ftype === 'out' && fd.advance ? num(fd.advance) : null;
         if (adv !== null && adv > 0) {
-          if (adv >= amount) { toast('La parte da farsi ridare deve essere minore del totale'); break; }
+          if (adv > amount) { toast('La parte da farsi ridare non può superare il totale'); break; }
           if (!creditAcc()) { toast('Manca il conto "Da farsi ridare"'); break; }
-          const rows = [{ ...row, amount: Math.round((amount - adv) * 100) / 100 },
+          const mine = Math.round((amount - adv) * 100) / 100;
+          // se è tutto per altri (es. un Glovo per un amico) non c'è nessuna spesa mia: solo il credito
+          const rows = [...(mine > 0 ? [{ ...row, amount: mine }] : []),
             { type: 'transfer', amount: adv, day: row.day, account_id: row.account_id, to_account_id: creditAcc().id, note: `Anticipo${row.note ? ': ' + row.note : ''}` }];
           check(await sb.from('fin_tx').insert(rows));
         } else {
@@ -1710,7 +1712,7 @@ app.addEventListener('submit', async (e) => {
         }
         form.reset();
         await reload('fin');
-        toast(adv > 0 ? `Salvato: tua parte ${eur(amount - adv)}, da farsi ridare ${eur(adv)}` : S.ftype === 'in' ? 'Entrata salvata 💚' : S.ftype === 'out' ? 'Uscita salvata' : 'Giroconto salvato');
+        toast(adv > 0 ? (amount - adv > 0.004 ? `Salvato: tua parte ${eur(amount - adv)}, da farsi ridare ${eur(adv)}` : `Salvato: ${eur(adv)} da farsi ridare (nessuna spesa tua)`) : S.ftype === 'in' ? 'Entrata salvata 💚' : S.ftype === 'out' ? 'Uscita salvata' : 'Giroconto salvato');
         break;
       }
       case 'fin-edit': {
