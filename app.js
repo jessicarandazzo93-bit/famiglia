@@ -1055,7 +1055,8 @@ const catLbl = (id) => { const c = fCat(id); return c ? `${c.icon} ${c.name}` : 
 const accLbl = (id) => { const a = fAcc(id); return a ? `${a.icon} ${a.name}` : '—'; };
 const isSpend = (a) => !a.kind || a.kind === 'normal';
 const myAccount = () => (S.fin.accounts.find((a) => a.owner === S.user.id && isSpend(a)) || S.fin.accounts.find(isSpend))?.id;
-const myFund = () => S.fin.accounts.find((a) => a.owner === S.user.id && a.kind === 'savings');
+const myFund = () => S.fin.accounts.find((a) => a.kind === 'savings'); // fondo di famiglia
+const spendOptions = (selected) => S.fin.accounts.filter(isSpend).map((a) => `<option value="${a.id}" ${a.id === selected ? 'selected' : ''}>${a.icon} ${esc(a.name)}</option>`).join('');
 const creditAcc = () => S.fin.accounts.find((a) => a.kind === 'credit');
 const fMonth = () => S.fmonth || ymNow();
 
@@ -1149,25 +1150,33 @@ function finEditCard() {
     </div></form>`;
 }
 
-// I miei due salvadanai: da spendere (conto) e da conservare (fondo)
+// Due salvadanai di famiglia: da spendere (i conti e i contanti) e da conservare (il fondo 🐷).
+// Il fondo non è un conto in banca a parte: è la parte dei soldi sul conto che non si considera spendibile.
 function finFundCard() {
-  const fund = myFund(), contoId = myAccount();
-  if (!fund || !contoId) return '';
-  const spend = finBalance(contoId), keep = finBalance(fund.id);
+  const fund = myFund();
+  if (!fund) return '';
+  const spendAccs = S.fin.accounts.filter(isSpend);
+  const spend = spendAccs.reduce((s, a) => s + finBalance(a.id), 0), keep = finBalance(fund.id);
   const fmt = (n) => String(Math.round(Math.abs(n) * 100) / 100).replace('.', ',');
-  return `<div class="card fund"><div class="stats" style="grid-template-columns:1fr 1fr">
+  const negative = spendAccs.map((a) => ({ a, b: finBalance(a.id) })).filter((x) => x.b < -0.004);
+  return `<div class="card fund"><div class="stats">
       <div class="stat"><b style="color:${spend < 0 ? 'var(--red)' : 'var(--ink)'}">${eur(spend)}</b><span>💳 da spendere</span></div>
-      <div class="stat"><b style="color:var(--green)">${eur(keep)}</b><span>🐷 da conservare</span></div></div>
-    ${spend < 0 ? `<form data-form="fund-move" data-dir="cover" class="warn-box">
-        <p style="margin:0 0 8px">⚠️ Hai speso <b>${eur(-spend)}</b> più di quello che c'era da spendere: li stai prendendo dal fondo.</p>
-        <div class="row"><input name="amount" inputmode="decimal" value="${fmt(spend)}" style="flex:1 1 90px"><button class="btn">Prendi dal fondo</button></div></form>`
-    : `<details style="margin-top:8px"><summary>🐷 Metti da parte o prendi dal fondo</summary>
-        <form data-form="fund-move" data-dir="save" style="margin-top:8px"><div class="row">
-          <input name="amount" inputmode="decimal" placeholder="€" required style="flex:1 1 90px">
-          <button class="btn">Metti nel fondo</button></div></form>
-        <form data-form="fund-move" data-dir="cover" style="margin-top:8px"><div class="row">
-          <input name="amount" inputmode="decimal" placeholder="€" required style="flex:1 1 90px">
-          <button class="btn ghost">Prendi dal fondo</button></div></form></details>`}
+      <div class="stat"><b style="color:var(--green)">${eur(keep)}</b><span>🐷 da conservare</span></div>
+      <div class="stat"><b>${eur(spend + keep)}</b><span>in tutto (conti + contanti)</span></div></div>
+    ${negative.map(({ a, b }) => `<form data-form="fund-move" data-dir="cover" class="warn-box">
+        <p style="margin:0 0 8px">⚠️ Su <b>${a.icon} ${esc(a.name)}</b> avete speso <b>${eur(-b)}</b> più di quello che c'era da spendere: li state prendendo dal fondo.</p>
+        <input type="hidden" name="account" value="${a.id}">
+        <div class="row"><input name="amount" inputmode="decimal" value="${fmt(b)}" style="flex:1 1 90px"><button class="btn">Prendi dal fondo</button></div></form>`).join('')}
+    <details style="margin-top:8px"><summary>🐷 Metti da parte o prendi dal fondo</summary>
+      <form data-form="fund-move" data-dir="save" style="margin-top:8px"><div class="row">
+        <input name="amount" inputmode="decimal" placeholder="€" required style="flex:1 1 80px">
+        <select name="account" style="flex:1 1 120px" aria-label="Da quale conto">${spendOptions(myAccount())}</select>
+        <button class="btn">Metti nel fondo</button></div></form>
+      <form data-form="fund-move" data-dir="cover" style="margin-top:8px"><div class="row">
+        <input name="amount" inputmode="decimal" placeholder="€" required style="flex:1 1 80px">
+        <select name="account" style="flex:1 1 120px" aria-label="Su quale conto">${spendOptions(myAccount())}</select>
+        <button class="btn ghost">Prendi dal fondo</button></div></form>
+      <p class="small muted" style="margin:8px 0 0">Spostare soldi qui non è una spesa né un'entrata: cambia solo quanto considerate spendibile.</p></details>
   </div>`;
 }
 
@@ -1393,13 +1402,22 @@ function viewFinImpostazioni() {
       <table>${outCats.map((c) => `<tr><td>${c.icon} ${esc(c.name)}</td><td style="width:110px"><input name="b${c.id}" id="fb-${c.id}" inputmode="decimal" placeholder="—" value="${c.budget != null ? String(c.budget).replace('.', ',') : ''}" data-fresh="1"></td></tr>`).join('')}</table>
       <p style="margin:12px 0 0"><button class="btn">Salva i budget</button></p></form>
 
-    <form class="card" data-form="fin-accounts"><h2>🏦 Conti</h2>
-      <p class="small muted" style="margin:0 0 8px">Saldo di partenza = quanto c'era sul conto il giorno in cui avete iniziato a segnare.</p>
-      <table>${S.fin.accounts.map((a) => `<tr><td>${a.icon} ${esc(a.name)}</td><td style="width:120px"><input name="ib${a.id}" id="fa-${a.id}" inputmode="decimal" value="${String(a.initial_balance).replace('.', ',')}" data-fresh="1"></td></tr>`).join('')}</table>
+    <form class="card" data-form="fin-accounts"><h2>🏦 Saldi di oggi</h2>
+      <p class="small" style="margin:0 0 8px">Scrivi <b>quanto vedete oggi</b> in banca (e i contanti in casa), e <b>di cui quanto è da conservare</b>.
+        L'app divide da sola: la parte da conservare va in 🐷 ${esc(myFund()?.name || 'Risparmi')}, il resto è da spendere.</p>
+      <table class="saldi"><tr><th></th><th>In banca / in casa</th><th>di cui 🐷 da conservare</th></tr>
+      ${S.fin.accounts.filter(isSpend).map((a) => {
+        const bank = !!a.owner; // i contanti non hanno una parte "da conservare"
+        return `<tr><td>${a.icon} ${esc(a.name)}</td>
+          <td><input name="ib${a.id}" id="fa-${a.id}" inputmode="decimal" placeholder="€" data-fresh="1"></td>
+          <td>${bank && myFund() ? `<input name="kp${a.id}" id="fk-${a.id}" inputmode="decimal" placeholder="0" data-fresh="1">` : ''}</td></tr>`;
+      }).join('')}</table>
+      <p class="small muted" style="margin:6px 0 0">Ora l'app conta: ${S.fin.accounts.filter(isSpend).map((a) => `${a.icon} ${eur(finBalance(a.id))}`).join(' · ')}${myFund() ? ` · 🐷 ${eur(finBalance(myFund().id))}` : ''}.
+        Lascia vuoto un conto se è già giusto. Il fondo diventa la somma delle parti "da conservare" che scrivi qui.</p>
       <div class="row" style="margin-top:10px"><input id="fa-new" name="newname" placeholder="Nuovo conto, es. Risparmi Fabrizio" maxlength="40">
         <select id="fa-kind" name="newkind" style="flex:0 0 150px"><option value="normal">💳 da spendere</option><option value="savings">🐷 da conservare</option></select></div>
       <p style="margin:10px 0 0"><button class="btn">Salva</button></p>
-      <p class="small muted" style="margin:8px 0 0">Un conto 🐷 "da conservare" creato da te diventa il tuo fondo: lo vedi accanto ai soldi da spendere.</p></form>
+      <p class="small muted" style="margin:8px 0 0">Il fondo 🐷 "da conservare" è di tutti e due: lo vedete accanto ai soldi da spendere.</p></form>
 
     <div class="card"><h2>🔁 Ricorrenti</h2>
       <p class="small muted" style="margin:0 0 8px"><b>Ogni mese</b>: l'app li propone e voi date l'ok. <b>Senza data</b>: stanno nella lista "Bollette e pagamenti" e li registrate quando arrivano.</p>
@@ -1795,7 +1813,7 @@ app.addEventListener('submit', async (e) => {
       }
       case 'fund-move': {
         const amount = num(fd.amount);
-        const fund = myFund(), conto = myAccount();
+        const fund = myFund(), conto = +fd.account || myAccount();
         if (!amount || amount <= 0 || !fund || !conto) { toast('Scrivi l\'importo'); break; }
         const save = form.dataset.dir === 'save';
         check(await sb.from('fin_tx').insert({ type: 'transfer', amount, day: ymd(new Date()),
@@ -1834,16 +1852,31 @@ app.addEventListener('submit', async (e) => {
         break;
       }
       case 'fin-accounts': {
-        for (const a of S.fin.accounts) {
-          const v = num(fd[`ib${a.id}`] ?? '0') ?? 0;
-          if (v !== +a.initial_balance) check(await sb.from('fin_accounts').update({ initial_balance: v }).eq('id', a.id));
+        // "Saldi di oggi": dal saldo reale ricavo il saldo di partenza che fa tornare i conti con i movimenti già segnati
+        const r2 = (n) => Math.round(n * 100) / 100;
+        const rows = [];
+        let bad = '';
+        for (const a of S.fin.accounts.filter(isSpend)) {
+          const raw = String(fd[`ib${a.id}`] ?? '').trim();
+          if (!raw) continue;
+          const bank = num(raw), keep = num(fd[`kp${a.id}`] || '0') ?? 0;
+          if (bank === null) bad = `Controlla l'importo di ${a.name}`;
+          else if (keep < 0 || keep > bank) bad = `Su ${a.name} la parte da conservare non può superare il totale`;
+          else rows.push({ a, target: bank - keep, keep });
         }
+        if (bad) { toast(bad); break; }
+        const setBalance = async (acc, target) => {
+          const delta = r2(target - finBalance(acc.id));
+          if (Math.abs(delta) >= 0.01) check(await sb.from('fin_accounts').update({ initial_balance: r2(+acc.initial_balance + delta) }).eq('id', acc.id));
+        };
+        for (const { a, target } of rows) await setBalance(a, target);
+        if (rows.length && myFund()) await setBalance(myFund(), rows.reduce((s, x) => s + x.keep, 0));
         if (fd.newname?.trim()) {
           const savings = fd.newkind === 'savings';
-          check(await sb.from('fin_accounts').insert({ name: fd.newname.trim(), icon: savings ? '🐷' : '🏦', kind: savings ? 'savings' : 'normal', owner: S.user.id, sort: S.fin.accounts.length + 1 }));
+          check(await sb.from('fin_accounts').insert({ name: fd.newname.trim(), icon: savings ? '🐷' : '🏦', kind: savings ? 'savings' : 'normal', owner: savings ? null : S.user.id, sort: S.fin.accounts.length + 1 }));
         }
         await reload('fin');
-        toast('Conti salvati');
+        toast(rows.length ? 'Saldi aggiornati ✓' : 'Conti salvati');
         break;
       }
       case 'fin-tpl': {

@@ -213,3 +213,6 @@ nav.tabs button { font-size: 10.5px; }
 .menu-head { padding: 8px 10px 10px; border-bottom: 1px solid var(--line); margin-bottom: 4px; font-weight: 600; }
 .menu button { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 10px; border-radius: 8px; cursor: pointer; font-size: 15px; }
 .menu button:hover, .menu button:focus-visible { background: var(--bg); }
+table.saldi th { font-size: 11px; }
+table.saldi td:first-child { white-space: nowrap; font-size: 13px; }
+table.saldi input { padding: 8px; }

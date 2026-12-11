@@ -6,3 +6,6 @@ select 'Risparmi Jessi', '🐷', 'savings', (select id from auth.users where ema
 where not exists (select 1 from public.fin_accounts where kind = 'savings' and name = 'Risparmi Jessi');
 update public.fin_accounts set sort = 3 where name = 'Conto Fabrizio';
 update public.fin_accounts set sort = 5 where name = 'Contanti';
+
+-- 2026-12-11: il fondo è di tutti e due
+update public.fin_accounts set name = 'Risparmi di famiglia', owner = null where kind = 'savings' and name = 'Risparmi Jessi';
