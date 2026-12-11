@@ -8,6 +8,7 @@ const db = {
     { id: 1, name: 'Pannolini', category: 'bambini', week_start: '2026-09-28', done: false, done_at: null, created_by: HIM, created_at: '2026-09-27T10:00:00Z' },
   ],
   diet_weeks_loaded: [],
+  shopping_history: [{ key: 'latte', name: 'Latte', times: 9, last_at: '2026-12-01' }, { key: 'pannolini', name: 'Pannolini', times: 7, last_at: '2026-12-02' }, { key: 'pane in cassetta', name: 'Pane in cassetta', times: 4, last_at: '2026-12-03' }, { key: 'pasta barilla', name: 'Pasta Barilla', times: 3, last_at: '2026-12-03' }],
   tasks: [
     { id: 1, title: 'Ritirare analisi', due: '2026-10-04', assignee: ME, done: false, created_by: ME, created_at: '2026-10-01T10:00:00Z' },
     { id: 2, title: 'Posta', due: null, assignee: null, done: false, created_by: HIM, created_at: '2026-10-02T10:00:00Z' },

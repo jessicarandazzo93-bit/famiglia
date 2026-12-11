@@ -1,6 +1,5 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
-import { SUPABASE_URL, SUPABASE_ANON_KEY, DEFAULT_DIET_START, VAPID_PUBLIC } from './config.js';
-import { DIET, QUICK } from './diet.js';
+import { SUPABASE_URL, SUPABASE_ANON_KEY, VAPID_PUBLIC } from './config.js';
 
 const app = document.getElementById('app');
 const configured = !SUPABASE_URL.startsWith('INCOLLA') && !SUPABASE_ANON_KEY.startsWith('INCOLLA');
@@ -34,11 +33,16 @@ const fmtDay = (s) => parseYmd(s).toLocaleDateString('it-IT', { weekday: 'short'
 const fmtLong = (s) => parseYmd(s).toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long' });
 const fmtDT = (s) => new Date(s).toLocaleString('it-IT', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 const hm = (t) => (t ? t.slice(0, 5) : '');
-const num = (v) => { const n = parseFloat(String(v).replace(',', '.')); return Number.isFinite(n) ? n : null; };
+// Legge importi scritti all'italiana: "5.000", "1.234,56", "45,50", "12 €"
+const num = (v) => {
+  let t = String(v ?? '').trim().replace(/[€\s]/g, '');
+  if (t.includes(',')) t = t.replace(/\./g, '').replace(',', '.');
+  else if (/^\d{1,3}(\.\d{3})+$/.test(t)) t = t.replace(/\./g, '');
+  const n = parseFloat(t);
+  return Number.isFinite(n) ? n : null;
+};
 const kgFmt = (n) => Number(n).toLocaleString('it-IT', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const GIORNI = ['Lunedì', 'Martedì', 'Mercoledì', 'Giovedì', 'Venerdì', 'Sabato', 'Domenica'];
-const CATS = [['dieta', '🥗 Dieta'], ['casa', '🏠 Casa'], ['bambini', '🧸 Bambini'], ['altro', '📦 Altro']];
-const catLabel = (c) => (CATS.find((x) => x[0] === c) || [c, c])[1];
 const MOODS = ['😣', '😕', '😐', '🙂', '😄'];
 const MOOD_TXT = ['Male', 'Così così', 'Normale', 'Bene', 'Benissimo'];
 const TAGS = ['Nausea', 'Stanchezza', 'Poca fame', 'Tanta fame', 'Mal di testa', 'Stitichezza', 'Gonfiore', 'Reflusso', 'Nervosa', 'Piena di energia', 'Dormito male'];
@@ -74,10 +78,9 @@ const S = {
   mine: { follows_diet: true, height_cm: null, goal_kg: null },
   shopping: [], tasks: [], weights: [], bp: [], wegovy: [], events: [], diary: [], cycle: [],
   tab: store.get('tab', 'oggi') === 'fuori' ? 'fare' : store.get('tab', 'oggi'),
-  htab: store.get('htab', 'dieta'),
+  htab: store.get('htab', 'diario') === 'dieta' ? 'diario' : store.get('htab', 'diario'),
+  shopHist: [],
   ttab: store.get('tab', '') === 'fuori' ? 'fuori' : store.get('ttab', 'casa'),
-  shopFilter: 'tutto',
-  dietWeek: null,
   calMonth: null,
   calDay: null,
   fin: { accounts: [], cats: [], tpls: [], tx: [] },
@@ -88,20 +91,11 @@ const S = {
   channel: null,
 };
 
-const dietStart = () => S.settings.diet_start || DEFAULT_DIET_START;
-function dietPos(date) {
-  const start = mondayOf(parseYmd(dietStart()));
-  const diff = daysBetween(start, date);
-  if (diff < 0) return null;
-  const w = Math.floor(diff / 7);
-  return { weekNum: w + 1, idx: w % 4, day: wdIdx(date) };
-}
-const dietDay = (date) => { const p = dietPos(date); return p ? { ...DIET.settimane[p.idx].giorni[p.day], pos: p } : null; };
-// Da venerdì la spesa è per la settimana successiva
-function shopWeek() {
-  const t = new Date();
-  return wdIdx(t) >= 4 ? addDays(mondayOf(t), 7) : mondayOf(t);
-}
+// settimana di riferimento delle voci della spesa (la colonna week_start del database)
+const shopWeek = () => mondayOf(new Date());
+// Cose comuni da suggerire finché lo storico è ancora vuoto
+const QUICK = ['Latte', 'Pane', 'Uova', 'Frutta', 'Insalata', 'Pasta', 'Acqua', 'Caffè', 'Carta igienica', 'Scottex', 'Detersivo piatti',
+  'Pastiglie lavastoviglie', 'Detersivo lavatrice', 'Sacchi spazzatura', 'Pannolini', 'Salviette', 'Omogeneizzati', 'Merende scuola'];
 const nameOf = (id) => (id === S.user?.id ? 'te' : S.profiles[id] || 'qualcuno');
 
 // Differenziata: { days: { '0': ['umido'], ... }, when: 'sera' | 'mattina', time: '20:30' }
@@ -273,22 +267,11 @@ const loaders = {
     ]);
     S.fin = { accounts: optional(accounts), cats: optional(cats), tpls: optional(tpls), tx: optional(tx) };
   },
+  async shopHist() {
+    S.shopHist = optional(await sb.from('shopping_history').select('key,name,times,last_at').order('times', { ascending: false }).order('last_at', { ascending: false }).limit(500));
+  },
 };
 const reload = async (...names) => { await Promise.all(names.map((n) => loaders[n]())); render(); };
-
-// La spesa della dieta si aggiunge solo a mano, col bottone in Spesa (salta quello che è già in lista)
-async function addDietShopping() {
-  const target = shopWeek();
-  const pos = dietPos(target);
-  if (!pos) { toast('La dieta non è ancora iniziata'); return; }
-  const have = new Set(S.shopping.filter((i) => !i.done).map((i) => i.name.toLowerCase()));
-  const rows = DIET.settimane[pos.idx].spesa.filter((n) => !have.has(n.toLowerCase()))
-    .map((name) => ({ name, category: 'dieta', week_start: ymd(target) }));
-  if (!rows.length) { toast('È già tutto in lista'); return; }
-  check(await sb.from('shopping_items').insert(rows));
-  await reload('shopping');
-  toast(`Aggiunte ${rows.length} cose della settimana ${pos.idx + 1}`);
-}
 
 function subscribe() {
   if (S.channel) return;
@@ -403,9 +386,6 @@ function renderName() {
     <form class="card" data-form="name">
       <label class="f" for="n-name">Come ti chiami? (lo vede anche l'altro, es. "Mamma")</label>
       <input id="n-name" name="name" maxlength="40" required>
-      <label class="f" style="display:flex;gap:8px;align-items:center;margin-top:12px">
-        <input type="checkbox" name="diet" checked style="width:auto"> Seguo il piano alimentare
-      </label>
       <p style="margin:14px 0 0"><button class="btn full">Inizia</button></p>
     </form></div>`;
 }
@@ -440,6 +420,7 @@ function render() {
     if (el.type === 'checkbox' || el.type === 'radio') el.checked = v; else el.value = v;
   }
   if (focus) document.getElementById(focus)?.focus();
+  if (S.tab === 'spesa') updateShopSuggest();
 }
 
 function nav() {
@@ -455,13 +436,6 @@ function nav() {
 }
 
 // ---------- OGGI ----------
-function mealBlock(g) {
-  return `<div class="meal">
-    <div class="lbl">Pranzo</div><div>${esc(g.pranzo)}</div>
-    <div class="lbl">Cena</div><div class="${g.libero ? 'free' : ''}">${esc(g.cena)}${g.doppio ? ' <span class="badge orange">cucina doppio</span>' : ''}</div>
-  </div>`;
-}
-
 function viewOggi() {
   const now = new Date();
   const today = ymd(now);
@@ -489,35 +463,6 @@ function viewOggi() {
         <div class="meta">${e.day === today ? '<span class="badge orange">oggi</span>' : '<span class="badge blue">domani</span>'}${e.who ? ' · ' + esc(e.who) : ''}</div></div></li>`).join('')}</ul></div>`;
   }
 
-  // Dieta
-  if (S.mine.follows_diet) {
-    const g = dietDay(now);
-    if (!g) {
-      out += `<div class="card info">🥗 La dieta parte <b>${fmtDay(ymd(mondayOf(parseYmd(dietStart()))))}</b>.</div>`;
-    } else {
-      out += `<div class="card"><h2>🍽️ Oggi si mangia <span class="badge">Settimana ${g.pos.idx + 1}${g.pos.weekNum > 4 ? ` · giro ${Math.ceil(g.pos.weekNum / 4)}` : ''}</span></h2>
-        <details class="meal-c"><summary>☕ Colazione: una a scelta</summary>
-          <ul style="margin:4px 0 6px 18px;padding:0">${DIET.colazioni.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></details>
-        ${mealBlock(g)}
-        <p class="small muted" style="margin:10px 0 0">💊 Libramed prima dei pasti con 2 bicchieri d'acqua · 💧 1,5–2 litri al giorno</p>
-      </div>`;
-
-      const gt = dietDay(addDays(now, 1));
-      if (gt && gt.pos.day <= 4) {
-        out += `<div class="card tip"><b>🌙 Stasera prepara il pranzo di domani</b><br>${esc(gt.pranzo)}
-          ${g.doppio ? '<div class="small" style="margin-top:4px">Usa la seconda porzione della cena di stasera.</div>' : ''}</div>`;
-      }
-      if (g.pos.day === 6) {
-        out += `<div class="card warn"><b>🕐 Domenica: 30 minuti di preparazione</b>
-          <ul style="margin:6px 0 0 18px;padding:0">${DIET.prepDomenica.map((p) => `<li>${esc(p)}</li>`).join('')}</ul></div>`;
-      }
-      const next = [1, 2, 3].map((n) => addDays(now, n)).map((d) => [d, dietDay(d)]).filter(([, x]) => x);
-      out += `<div class="card"><details open><summary>🗓️ Prossimi giorni</summary>${next.map(([d, x]) =>
-        `<div style="margin-top:10px"><b style="text-transform:capitalize">${fmtLong(ymd(d))}</b>${mealBlock(x)}</div>`).join('')}
-        <p style="margin:10px 0 0"><button class="btn ghost" data-act="go-dieta">Vedi tutta la settimana</button></p></details></div>`;
-    }
-  }
-
   // Come ti senti
   const d = S.diary.find((x) => x.day === today);
   out += `<div class="card"><h2>💭 Come ti senti oggi?</h2><div class="moods">${MOODS.map((m, i) =>
@@ -533,9 +478,8 @@ function viewOggi() {
 
   // Spesa
   const toBuy = S.shopping.filter((i) => !i.done);
-  const left = toBuy.filter((i) => i.week_start < ymd(shopWeek())).length;
   out += `<div class="card" data-act="tab" data-v="spesa" style="cursor:pointer"><h2>🛒 Spesa</h2>
-    ${toBuy.length ? `<b>${toBuy.length}</b> cose da prendere${left ? ` · <span class="badge orange">${left} rimaste dalla volta scorsa</span>` : ''}` : 'Lista vuota 🎉'}
+    ${toBuy.length ? `<b>${toBuy.length}</b> cose da prendere` : 'Lista vuota 🎉'}
     <div class="small muted" style="margin-top:4px">Tocca per aprire la lista →</div></div>`;
 
   // Soldi
@@ -568,40 +512,10 @@ function viewOggi() {
 
 // ---------- SALUTE ----------
 function viewSalute() {
-  const tabs = [['dieta', 'Dieta'], ['diario', 'Diario'], ['peso', 'Peso'], ['ciclo', 'Ciclo'], ['pressione', 'Pressione'], ['wegovy', 'Wegovy']];
+  const tabs = [['diario', 'Diario'], ['peso', 'Peso'], ['ciclo', 'Ciclo'], ['pressione', 'Pressione'], ['wegovy', 'Wegovy']];
   const seg = `<div class="seg scroll">${tabs.map(([k, l]) => `<button class="${S.htab === k ? 'on' : ''}" data-act="htab" data-v="${k}">${l}</button>`).join('')}</div>`;
-  const sub = { dieta: viewDieta, diario: viewDiario, peso: viewPeso, ciclo: viewCiclo, pressione: viewPressione, wegovy: viewWegovy }[S.htab] || viewDieta;
+  const sub = { diario: viewDiario, peso: viewPeso, ciclo: viewCiclo, pressione: viewPressione, wegovy: viewWegovy }[S.htab] || viewDiario;
   return `<h1>💚 Salute</h1><div class="small muted">Diario, peso, ciclo, pressione e Wegovy li vedi solo tu.</div>${seg}${sub()}`;
-}
-
-function viewDieta() {
-  const pos = dietPos(new Date());
-  const w = S.dietWeek ?? (pos ? pos.idx : 0);
-  const sett = DIET.settimane[w];
-  const chips = DIET.settimane.map((_, i) => `<button class="chip ${i === w ? 'on' : ''}" data-act="dweek" data-v="${i}">Settimana ${i + 1}</button>`).join('');
-  const days = sett.giorni.map((g, i) => {
-    const isToday = pos && pos.idx === w && pos.day === i;
-    const past = pos && pos.idx === w && i < pos.day;
-    return `<div class="card day ${isToday ? 'today' : ''} ${past ? 'past' : ''}">
-      <h2>${GIORNI[i]} ${isToday ? '<span class="badge">oggi</span>' : ''}</h2>${mealBlock(g)}</div>`;
-  }).join('');
-  return `<div class="chips">${chips}</div>
-    ${sett.nota ? `<div class="card info small">${esc(sett.nota)}</div>` : ''}
-    ${days}
-    <div class="card">
-      <details open><summary>🔑 Le regole</summary><ul>${DIET.regole.map((r) => `<li>${esc(r)}</li>`).join('')}</ul></details>
-      <details><summary>📏 Porzioni</summary><table>${DIET.porzioni.map(([a, b]) => `<tr><td>${esc(a)}</td><td>${esc(b)}</td></tr>`).join('')}</table></details>
-      <details><summary>☕ Colazioni</summary><ul>${DIET.colazioni.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></details>
-      <details><summary>🍎 Spuntini (1–2 al giorno)</summary><ul>${DIET.spuntini.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></details>
-    </div>
-    <form class="card" data-form="diet-settings"><h2>⚙️ Impostazioni dieta</h2>
-      <label class="f" for="d-start">Lunedì di inizio (vale per tutta la famiglia)</label>
-      <input id="d-start" name="start" type="date" value="${esc(dietStart())}" data-fresh="1">
-      <label class="f" style="display:flex;gap:8px;align-items:center;margin-top:10px">
-        <input id="d-follow" name="follow" type="checkbox" style="width:auto" ${S.mine.follows_diet ? 'checked' : ''} data-fresh="1"> Seguo il piano (mostra i pasti in "Oggi")
-      </label>
-      <p style="margin:12px 0 0"><button class="btn">Salva</button></p></form>
-    <div class="card warn small">⚠️ Questo piano non sostituisce il parere della tua endocrinologa. Se allatti, se hai capogiri o se la pressione scende molto, avvisa il medico.</div>`;
 }
 
 function viewDiario() {
@@ -750,54 +664,53 @@ function viewWegovy() {
 }
 
 // ---------- SPESA ----------
-function shopRow(i, target) {
-  const left = !i.done && i.week_start < target;
+function shopRow(i) {
   return `<li class="item ${i.done ? 'done' : ''}">
     <button class="check" data-act="shop-toggle" data-v="${i.id}" aria-label="${i.done ? 'Rimetti in lista' : 'Preso'}">${i.done ? '✓' : ''}</button>
-    <div class="main" data-act="shop-toggle" data-v="${i.id}"><div class="title">${esc(i.name)} ${left ? '<span class="badge orange">rimasto</span>' : ''}</div>
+    <div class="main" data-act="shop-toggle" data-v="${i.id}"><div class="title">${esc(i.name)}</div>
       <div class="meta">${i.done ? `preso da ${esc(nameOf(i.done_by ?? null))}` : `aggiunto da ${esc(nameOf(i.created_by))}`}</div></div>
     <button class="x" data-act="shop-del" data-v="${i.id}" aria-label="Elimina">✕</button></li>`;
 }
 
+// Suggerimenti: prima quello che comprate più spesso, poi le cose comuni; mai quello che è già in lista
+const norm = (s) => s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim();
+function shopSuggestions(text, n) {
+  const have = new Set(S.shopping.filter((i) => !i.done).map((i) => norm(i.name)));
+  const seen = new Set();
+  const pool = [...S.shopHist.map((h) => h.name), ...QUICK].filter((name) => {
+    const k = norm(name);
+    if (have.has(k) || seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+  const q = norm(text || '');
+  if (!q) return pool.slice(0, n);
+  const starts = pool.filter((x) => norm(x).startsWith(q));
+  const inside = pool.filter((x) => !norm(x).startsWith(q) && norm(x).includes(q));
+  return [...starts, ...inside].slice(0, n);
+}
+function updateShopSuggest() {
+  const box = document.getElementById('s-sugg');
+  const input = document.getElementById('s-name');
+  if (!box || !input) return;
+  const text = input.value;
+  const list = shopSuggestions(text, text ? 6 : 10);
+  box.innerHTML = list.length ? `<div class="small muted" style="margin:8px 0 4px">${text ? 'Forse cercavi:' : '⭐ Di solito comprate:'}</div>
+    <div class="chips" style="margin:0">${list.map((x) => `<button type="button" class="chip add" data-act="quick" data-v="${esc(x)}">${esc(x)}</button>`).join('')}</div>` : '';
+}
+
 function viewSpesa() {
-  const target = ymd(shopWeek());
-  const f = S.shopFilter;
-  const items = S.shopping.filter((i) => f === 'tutto' || i.category === f);
-  const todo = items.filter((i) => !i.done);
-  const done = items.filter((i) => i.done);
-  const count = (c) => S.shopping.filter((i) => !i.done && (c === 'tutto' || i.category === c)).length;
-  const filters = [['tutto', 'Tutto'], ...CATS].map(([k, l]) =>
-    `<button class="chip ${f === k ? 'on' : ''}" data-act="filter" data-v="${k}">${l} (${count(k)})</button>`).join('');
-
-  const groups = CATS.map(([c, l]) => {
-    const g = todo.filter((i) => i.category === c);
-    return g.length ? `<h3>${l}</h3><ul class="list">${g.map((i) => shopRow(i, target)).join('')}</ul>` : '';
-  }).join('');
-
-  const quickSets = f === 'tutto' ? [['dieta', 'Dispensa', QUICK.dispensa], ['casa', 'Casa', QUICK.casa], ['bambini', 'Bambini', QUICK.bambini]]
-    : f === 'dieta' ? [['dieta', 'Dispensa', QUICK.dispensa]] : QUICK[f] ? [[f, catLabel(f), QUICK[f]]] : [];
-  const have = new Set(S.shopping.filter((i) => !i.done).map((i) => i.name.toLowerCase()));
-  const quick = quickSets.map(([c, l, arr]) => {
-    const list = arr.filter((n) => !have.has(n.toLowerCase()));
-    return list.length ? `<div class="small muted" style="margin-top:6px">${l}</div><div class="chips">${list.map((n) =>
-      `<button class="chip add" data-act="quick" data-v="${esc(n)}" data-c="${c}">${esc(n)}</button>`).join('')}</div>` : '';
-  }).join('');
-
-  const defCat = f === 'tutto' ? 'casa' : f;
-  return `<h1>🛒 Spesa</h1><div class="small muted">Per la settimana del ${fmtDay(target)} · quello che non prendi resta in lista</div>
+  const todo = S.shopping.filter((i) => !i.done);
+  const done = S.shopping.filter((i) => i.done);
+  return `<h1>🛒 Spesa</h1><div class="small muted">Quello che non prendete resta in lista</div>
     <form class="card" data-form="shop-add">
-      <div class="row"><input id="s-name" name="name" placeholder="Cosa serve?" maxlength="80" required autocomplete="off">
-      <select id="s-cat" name="category" style="flex:0 0 120px">${CATS.map(([k, l]) => `<option value="${k}" ${k === defCat ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      <div class="row"><input id="s-name" name="name" placeholder="Cosa serve?" maxlength="80" required autocomplete="off" autocapitalize="sentences">
       <button class="btn">+</button></div>
-      ${quick ? `<details style="margin-top:6px"><summary>⚡ Aggiunte veloci</summary>${quick}</details>` : ''}
-      ${S.mine.follows_diet && (f === 'tutto' || f === 'dieta') && dietPos(shopWeek())
-        ? `<p style="margin:8px 0 0"><button type="button" class="btn ghost" data-act="diet-shop">🥗 Aggiungi la spesa della dieta (settimana ${dietPos(shopWeek()).idx + 1})</button></p>` : ''}
+      <div id="s-sugg"></div>
     </form>
-    <div class="chips">${filters}</div>
-    <div class="card">${todo.length ? groups : '<span class="muted">Niente da comprare qui 🎉</span>'}
-      ${f === 'tutto' || f === 'dieta' ? '<p class="small muted" style="margin:10px 0 0">Le quantità della dieta sono per una persona: per il resto della famiglia moltiplica carne, pesce, frutta e verdura.</p>' : ''}</div>
+    <div class="card">${todo.length ? `<ul class="list">${todo.map(shopRow).join('')}</ul>` : '<span class="muted">Niente da comprare 🎉</span>'}</div>
     ${done.length ? `<div class="card"><details><summary>✓ Presi negli ultimi 7 giorni (${done.length})</summary>
-      <ul class="list">${done.map((i) => shopRow(i, target)).join('')}</ul>
+      <ul class="list">${done.map(shopRow).join('')}</ul>
       <p style="margin:10px 0 0"><button class="btn danger" data-act="shop-clear">Svuota i presi</button></p></details></div>` : ''}`;
 }
 
@@ -1475,6 +1388,8 @@ async function saveDiary(day, patch) {
   await reload('diary');
 }
 
+app.addEventListener('input', (e) => { if (e.target.id === 's-name') updateShopSuggest(); });
+
 app.addEventListener('change', (e) => {
   // evidenzia subito le scelte (faccine, etichette, giorni della differenziata)
   const lbl = e.target.closest('label.mood, label.chip');
@@ -1498,11 +1413,8 @@ app.addEventListener('click', async (e) => {
       case 'tab': S.tab = v; store.set('tab', v); render(); window.scrollTo(0, 0); break;
       case 'htab': S.htab = v; store.set('htab', v); render(); break;
       case 'ttab': S.ttab = v; store.set('ttab', v); render(); break;
-      case 'go-dieta': S.tab = 'salute'; S.htab = 'dieta'; store.set('tab', 'salute'); store.set('htab', 'dieta'); render(); window.scrollTo(0, 0); break;
       case 'go-diario': S.tab = 'salute'; S.htab = 'diario'; store.set('tab', 'salute'); store.set('htab', 'diario'); render(); window.scrollTo(0, 0); break;
       case 'go-ciclo': S.tab = 'salute'; S.htab = 'ciclo'; store.set('tab', 'salute'); store.set('htab', 'ciclo'); render(); window.scrollTo(0, 0); break;
-      case 'dweek': S.dietWeek = +v; render(); break;
-      case 'filter': S.shopFilter = v; render(); break;
       case 'menu': {
         const m = el.parentElement.querySelector('.menu');
         m.hidden = !m.hidden;
@@ -1586,13 +1498,12 @@ app.addEventListener('click', async (e) => {
         check(await sb.from('shopping_items').delete().eq('id', +v));
         break;
       case 'shop-clear': {
-        const ids = S.shopping.filter((i) => i.done && (S.shopFilter === 'tutto' || i.category === S.shopFilter)).map((i) => i.id);
+        const ids = S.shopping.filter((i) => i.done).map((i) => i.id);
         if (!ids.length || !confirm('Togliere dalla lista tutte le cose già prese?')) return;
         S.shopping = S.shopping.filter((i) => !ids.includes(i.id)); render();
         check(await sb.from('shopping_items').delete().in('id', ids));
         break;
       }
-      case 'diet-shop': await addDietShopping(); break;
 
       // Soldi
       case 'ftab': S.ftab = v; store.set('ftab', v); render(); window.scrollTo(0, 0); break;
@@ -1634,11 +1545,14 @@ app.addEventListener('click', async (e) => {
         toast('File scaricato: si apre con Excel o Numbers');
         break;
       }
-      case 'quick':
-        check(await sb.from('shopping_items').insert({ name: v, category: el.dataset.c, week_start: ymd(shopWeek()) }));
+      case 'quick': {
+        check(await sb.from('shopping_items').insert({ name: v, category: 'altro', week_start: ymd(shopWeek()) }));
+        const inp = document.getElementById('s-name');
+        if (inp) inp.value = '';
         toast(`Aggiunto: ${v}`);
-        await reload('shopping');
+        await reload('shopping', 'shopHist');
         break;
+      }
 
       case 'task-toggle': {
         const t = S.tasks.find((x) => x.id === +v);
@@ -1694,14 +1608,14 @@ app.addEventListener('submit', async (e) => {
       }
       case 'name': {
         check(await sb.from('profiles').upsert({ id: S.user.id, name: fd.name.trim() }));
-        check(await sb.from('user_settings').upsert({ user_id: S.user.id, follows_diet: !!fd.diet }));
+        check(await sb.from('user_settings').upsert({ user_id: S.user.id }));
         await start(S.user);
         break;
       }
       case 'shop-add':
-        check(await sb.from('shopping_items').insert({ name: fd.name.trim(), category: fd.category, week_start: ymd(shopWeek()) }));
+        check(await sb.from('shopping_items').insert({ name: fd.name.trim(), category: 'altro', week_start: ymd(shopWeek()) }));
         form.reset();
-        await reload('shopping');
+        await reload('shopping', 'shopHist');
         document.getElementById('s-name')?.focus();
         break;
       case 'task-add':
@@ -1912,19 +1826,6 @@ app.addEventListener('submit', async (e) => {
         check(await sb.from('app_settings').upsert({ key: 'rifiuti', value: { days, alt, when: fd.when, time: rif().time || '' } }));
         await reload('settings');
         toast('Differenziata salvata');
-        break;
-      }
-      case 'diet-settings': {
-        const follows = !!fd.follow;
-        if (fd.start && fd.start !== dietStart()) {
-          const monday = ymd(mondayOf(parseYmd(fd.start)));
-          check(await sb.from('app_settings').upsert({ key: 'diet_start', value: monday }));
-        }
-        check(await sb.from('user_settings').upsert({ user_id: S.user.id, follows_diet: follows }));
-        await Promise.all([loaders.settings(), loaders.mine()]);
-        S.dietWeek = null;
-        render();
-        toast('Salvato');
         break;
       }
       case 'health-settings': {
