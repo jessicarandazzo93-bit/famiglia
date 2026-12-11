@@ -202,3 +202,5 @@ code { background: var(--bg); padding: 1px 5px; border-radius: 5px; font-size: 1
 .legend li b { margin-left: auto; }
 .legend i, i.lg { display: inline-block; width: 10px; height: 10px; border-radius: 3px; flex: 0 0 10px; }
 nav.tabs button { font-size: 10.5px; }
+.warn-box { margin-top: 10px; padding: 10px; border-radius: 10px; background: var(--red-soft); }
+.edit-card { border: 2px solid var(--green); }

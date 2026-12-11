@@ -444,7 +444,7 @@ function nav() {
   const b = (id, ic, lbl, dot) => `<button class="${S.tab === id ? 'on' : ''}" data-act="tab" data-v="${id}">
       <span class="ic">${ic}</span>${lbl}${dot ? `<span class="dot">${dot}</span>` : ''}</button>`;
   return `<nav class="tabs"><div class="in">
-    ${b('oggi', '🏡', 'Oggi')}${b('salute', '💚', 'Salute')}${b('spesa', '🛒', 'Spesa', toBuy)}${b('fare', '📋', 'Da fare', late)}${b('calendario', '📅', 'Agenda', evToday)}${b('soldi', '💰', 'Soldi', finPending(ymNow()).length)}
+    ${b('oggi', '🏡', 'Oggi')}${b('salute', '💚', 'Salute')}${b('spesa', '🛒', 'Spesa', toBuy)}${b('fare', '📋', 'Da fare', late)}${b('calendario', '📅', 'Agenda', evToday)}${b('soldi', '💰', 'Finanze', finPending(ymNow()).length)}
   </div></nav>`;
 }
 
@@ -1038,7 +1038,7 @@ function parseLine(line) {
   return { day: ymd(date), time: h !== undefined ? `${pad(h)}:${mi}` : null, title: title.slice(0, 120), who };
 }
 
-// ---------- SOLDI (finanze di famiglia) ----------
+// ---------- FINANZE di famiglia ----------
 const eur = (n) => Number(n || 0).toLocaleString('it-IT', { style: 'currency', currency: 'EUR' });
 const ymNow = () => ymd(new Date()).slice(0, 7);
 const addMonths = (m, n) => { const d = new Date(+m.slice(0, 4), +m.slice(5, 7) - 1 + n, 1); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}`; };
@@ -1047,7 +1047,10 @@ const fCat = (id) => S.fin.cats.find((c) => c.id === id);
 const fAcc = (id) => S.fin.accounts.find((a) => a.id === id);
 const catLbl = (id) => { const c = fCat(id); return c ? `${c.icon} ${c.name}` : '📦 Senza categoria'; };
 const accLbl = (id) => { const a = fAcc(id); return a ? `${a.icon} ${a.name}` : '—'; };
-const myAccount = () => (S.fin.accounts.find((a) => a.owner === S.user.id) || S.fin.accounts[0])?.id;
+const isSpend = (a) => !a.kind || a.kind === 'normal';
+const myAccount = () => (S.fin.accounts.find((a) => a.owner === S.user.id && isSpend(a)) || S.fin.accounts.find(isSpend))?.id;
+const myFund = () => S.fin.accounts.find((a) => a.owner === S.user.id && a.kind === 'savings');
+const creditAcc = () => S.fin.accounts.find((a) => a.kind === 'credit');
 const fMonth = () => S.fmonth || ymNow();
 
 // Movimenti di un mese (giroconti esclusi dai totali); acc = 'all' o id di un conto
@@ -1092,7 +1095,7 @@ function catOptions(type, selected) {
     return g ? `<optgroup label="${esc(g)}">${opts}</optgroup>` : opts;
   }).join('');
 }
-const accOptions = (selected) => S.fin.accounts.map((a) => `<option value="${a.id}" ${a.id === selected ? 'selected' : ''}>${a.icon} ${esc(a.name)}</option>`).join('');
+const accOptions = (selected, withCredit = false) => S.fin.accounts.filter((a) => withCredit || a.kind !== 'credit').map((a) => `<option value="${a.id}" ${a.id === selected ? 'selected' : ''}>${a.icon} ${esc(a.name)}</option>`).join('');
 
 function finHeader() {
   const m = fMonth();
@@ -1105,11 +1108,76 @@ function finHeader() {
 }
 
 function viewSoldi() {
-  if (!S.fin.accounts.length) return '<h1>💰 Soldi</h1><div class="card info">Sto preparando i conti… se resta così, chiudi e riapri l\'app.</div>';
+  if (!S.fin.accounts.length) return '<h1>💰 Finanze</h1><div class="card info">Sto preparando i conti… se resta così, chiudi e riapri l\'app.</div>';
   const tabs = [['mese', 'Mese'], ['movimenti', 'Movimenti'], ['report', 'Report'], ['impostazioni', 'Impostazioni']];
   const seg = `<div class="seg">${tabs.map(([k, l]) => `<button class="${S.ftab === k ? 'on' : ''}" data-act="ftab" data-v="${k}">${l}</button>`).join('')}</div>`;
   const sub = { mese: viewFinMese, movimenti: viewFinMovimenti, report: viewFinReport, impostazioni: viewFinImpostazioni }[S.ftab] || viewFinMese;
-  return `<h1>💰 Soldi</h1><div class="small muted">Bilancio di famiglia · lo vedete tutti e due</div>${seg}${sub()}`;
+  return `<h1>💰 Finanze</h1><div class="small muted">Bilancio di famiglia · lo vedete tutti e due</div>${seg}${finEditCard()}${sub()}`;
+}
+
+// Modifica completa di un movimento già registrato (si apre toccandolo)
+function finEditCard() {
+  const t = S.fedit && S.fin.tx.find((x) => x.id === S.fedit.id);
+  if (!t) return '';
+  const type = S.fedit.type;
+  const types = [['out', '➖ Uscita'], ['in', '➕ Entrata'], ['transfer', '🔁 Giroconto']];
+  const amt = String(t.amount).replace('.', ',');
+  return `<form class="card edit-card" data-form="fin-edit"><h2>✏️ Modifica movimento</h2>
+    <div class="seg" style="margin:0 0 10px">${types.map(([k, l]) => `<button type="button" class="${type === k ? 'on' : ''}" data-act="fetype" data-v="${k}">${l}</button>`).join('')}</div>
+    <input id="fe-amount" name="amount" class="big-amount" inputmode="decimal" value="${amt}" required autocomplete="off">
+    ${type === 'transfer' ? `
+      <div class="row" style="margin-top:8px">
+        <div><label class="f" for="fe-acc">Da</label><select id="fe-acc" name="account">${accOptions(t.account_id, true)}</select></div>
+        <div><label class="f" for="fe-to">A</label><select id="fe-to" name="to">${accOptions(t.to_account_id ?? S.fin.accounts.find((a) => a.id !== t.account_id)?.id, true)}</select></div>
+      </div>` : `
+      <label class="f" for="fe-cat">Categoria</label>
+      <select id="fe-cat" name="category" required><option value="">Scegli…</option>${catOptions(type, fCat(t.category_id)?.type === type ? t.category_id : null)}</select>
+      <label class="f" for="fe-acc">${type === 'in' ? 'Su quale conto / chi' : 'Chi ha pagato, con cosa'}</label>
+      <select id="fe-acc" name="account">${accOptions(t.account_id, true)}</select>`}
+    <label class="f" for="fe-day">Giorno</label><input id="fe-day" name="day" type="date" value="${t.day}" required>
+    <label class="f" for="fe-note">Nota</label><input id="fe-note" name="note" value="${esc(t.note || '')}" maxlength="200" autocomplete="off">
+    <div class="row" style="margin-top:12px">
+      <button class="btn">Salva modifiche</button>
+      <button type="button" class="btn ghost" data-act="fedit-cancel">Annulla</button>
+      <button type="button" class="btn danger" data-act="ftx-del" data-v="${t.id}">Elimina</button>
+    </div></form>`;
+}
+
+// I miei due salvadanai: da spendere (conto) e da conservare (fondo)
+function finFundCard() {
+  const fund = myFund(), contoId = myAccount();
+  if (!fund || !contoId) return '';
+  const spend = finBalance(contoId), keep = finBalance(fund.id);
+  const fmt = (n) => String(Math.round(Math.abs(n) * 100) / 100).replace('.', ',');
+  return `<div class="card fund"><div class="stats" style="grid-template-columns:1fr 1fr">
+      <div class="stat"><b style="color:${spend < 0 ? 'var(--red)' : 'var(--ink)'}">${eur(spend)}</b><span>💳 da spendere</span></div>
+      <div class="stat"><b style="color:var(--green)">${eur(keep)}</b><span>🐷 da conservare</span></div></div>
+    ${spend < 0 ? `<form data-form="fund-move" data-dir="cover" class="warn-box">
+        <p style="margin:0 0 8px">⚠️ Hai speso <b>${eur(-spend)}</b> più di quello che c'era da spendere: li stai prendendo dal fondo.</p>
+        <div class="row"><input name="amount" inputmode="decimal" value="${fmt(spend)}" style="flex:1 1 90px"><button class="btn">Prendi dal fondo</button></div></form>`
+    : `<details style="margin-top:8px"><summary>🐷 Metti da parte o prendi dal fondo</summary>
+        <form data-form="fund-move" data-dir="save" style="margin-top:8px"><div class="row">
+          <input name="amount" inputmode="decimal" placeholder="€" required style="flex:1 1 90px">
+          <button class="btn">Metti nel fondo</button></div></form>
+        <form data-form="fund-move" data-dir="cover" style="margin-top:8px"><div class="row">
+          <input name="amount" inputmode="decimal" placeholder="€" required style="flex:1 1 90px">
+          <button class="btn ghost">Prendi dal fondo</button></div></form></details>`}
+  </div>`;
+}
+
+// Soldi anticipati per altri (es. regalo di gruppo): restano "da farsi ridare" finché non tornano
+function finCreditCard() {
+  const c = creditAcc();
+  if (!c) return '';
+  const owed = finBalance(c.id);
+  if (owed <= 0.004) return '';
+  return `<form class="card tip" data-form="fin-repay"><h2>🤝 Da farsi ridare: ${eur(owed)}</h2>
+    <p class="small" style="margin:0 0 8px">Soldi anticipati per altri. Quando te li ridanno, segnalo qui (non conta come entrata).</p>
+    <div class="row">
+      <input name="amount" inputmode="decimal" value="${String(Math.round(owed * 100) / 100).replace('.', ',')}" required style="flex:1 1 90px">
+      <select name="account" style="flex:1 1 130px">${accOptions(myAccount())}</select>
+      <button class="btn">Ridati ✓</button>
+    </div></form>`;
 }
 
 function finStats(month, acc) {
@@ -1145,9 +1213,13 @@ function finAddForm() {
         <div><label class="f" for="f-day">Giorno</label><input id="f-day" name="day" type="date" value="${ymd(new Date())}"></div>
       </div>`}
     <input id="f-note" name="note" placeholder="Nota (facoltativa), es. Esselunga, farmacia…" maxlength="200" style="margin-top:8px" autocomplete="off">
+    ${t === 'out' ? `<details style="margin-top:8px"><summary>🤝 Hai pagato anche per altri? (es. regalo di gruppo)</summary>
+      <label class="f" for="f-adv">Di questo importo, quanto ti devono ridare? (€)</label>
+      <input id="f-adv" name="advance" inputmode="decimal" placeholder="es. 60" autocomplete="off">
+      <p class="small muted" style="margin:6px 0 0">Nella spesa conta solo la tua parte; il resto va in "🤝 Da farsi ridare" finché non te lo restituiscono.</p></details>` : ''}
     <p style="margin:12px 0 0"><button class="btn full">Salva</button></p>
     ${t === 'out' ? '<p class="small muted" style="margin:8px 0 0">💡 Puoi segnare anche una spesa fatta dall’altro: scegli il conto di chi ha pagato. Pagato in contanti? Scegli 💵 Contanti.</p>' : ''}
-    ${t === 'in' ? '<p class="small muted" style="margin:8px 0 0">💡 Soldi in contanti (es. un regalo)? Scegli 💵 Contanti.</p>' : ''}
+    ${t === 'in' ? '<p class="small muted" style="margin:8px 0 0">💡 Entrata extra (regalo, bonus, rimborso)? Mettila su 🐷 Risparmi, così va nel fondo da conservare. In contanti? Scegli 💵 Contanti.</p>' : ''}
   </form>`;
 }
 
@@ -1216,7 +1288,9 @@ function viewFinMese() {
   const m = fMonth();
   const last = finMonthTx(m, S.facc).slice(0, 5);
   return `${finHeader()}${finStats(m, S.facc)}
+    ${m === ymNow() ? finFundCard() : ''}
     ${m === ymNow() ? finAddForm() : ''}
+    ${finCreditCard()}
     ${finPendingCard(m)}
     ${m === ymNow() ? finIrregularCard() : ''}
     ${S.facc === 'all' ? budgetBars(m) : ''}
@@ -1316,7 +1390,10 @@ function viewFinImpostazioni() {
     <form class="card" data-form="fin-accounts"><h2>🏦 Conti</h2>
       <p class="small muted" style="margin:0 0 8px">Saldo di partenza = quanto c'era sul conto il giorno in cui avete iniziato a segnare.</p>
       <table>${S.fin.accounts.map((a) => `<tr><td>${a.icon} ${esc(a.name)}</td><td style="width:120px"><input name="ib${a.id}" id="fa-${a.id}" inputmode="decimal" value="${String(a.initial_balance).replace('.', ',')}" data-fresh="1"></td></tr>`).join('')}</table>
-      <div class="row" style="margin-top:10px"><input id="fa-new" name="newname" placeholder="Nuovo conto, es. Libretto bimbi" maxlength="40"><button class="btn">Salva</button></div></form>
+      <div class="row" style="margin-top:10px"><input id="fa-new" name="newname" placeholder="Nuovo conto, es. Risparmi Fabrizio" maxlength="40">
+        <select id="fa-kind" name="newkind" style="flex:0 0 150px"><option value="normal">💳 da spendere</option><option value="savings">🐷 da conservare</option></select></div>
+      <p style="margin:10px 0 0"><button class="btn">Salva</button></p>
+      <p class="small muted" style="margin:8px 0 0">Un conto 🐷 "da conservare" creato da te diventa il tuo fondo: lo vedi accanto ai soldi da spendere.</p></form>
 
     <div class="card"><h2>🔁 Ricorrenti</h2>
       <p class="small muted" style="margin:0 0 8px"><b>Ogni mese</b>: l'app li propone e voi date l'ok. <b>Senza data</b>: stanno nella lista "Bollette e pagamenti" e li registrate quando arrivano.</p>
@@ -1487,21 +1564,20 @@ app.addEventListener('click', async (e) => {
       case 'ftx-del':
         if (!confirm('Eliminare questo movimento?')) return;
         check(await sb.from('fin_tx').delete().eq('id', +v));
+        if (S.fedit?.id === +v) S.fedit = null;
         await reload('fin');
         break;
       case 'ftx-edit': {
         const t = S.fin.tx.find((x) => x.id === +v);
         if (!t) return;
-        const a = prompt('Importo (€)', String(t.amount).replace('.', ','));
-        if (a === null) return;
-        const amount = num(a);
-        if (!amount || amount <= 0) { toast('Importo non valido'); return; }
-        const note = prompt('Nota', t.note || '');
-        check(await sb.from('fin_tx').update({ amount, note: note === null ? t.note : note.trim() || null }).eq('id', t.id));
-        await reload('fin');
-        toast('Movimento aggiornato');
+        document.querySelector('.edit-card')?.remove(); // non riportare i valori di un'altra modifica
+        S.fedit = { id: t.id, type: t.type };
+        render();
+        document.querySelector('.edit-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
         break;
       }
+      case 'fetype': if (S.fedit) { S.fedit.type = v; render(); } break;
+      case 'fedit-cancel': S.fedit = null; render(); break;
       case 'ftpl-del':
         if (!confirm('Togliere questo ricorrente? I movimenti già registrati restano.')) return;
         check(await sb.from('fin_templates').update({ active: false }).eq('id', +v));
@@ -1660,10 +1736,59 @@ app.addEventListener('submit', async (e) => {
           if (!fd.category) { toast('Scegli la categoria'); break; }
           Object.assign(row, { category_id: +fd.category, day: fd.day || ymd(new Date()) });
         }
-        check(await sb.from('fin_tx').insert(row));
+        // Pagato anche per altri: nella spesa va solo la mia parte, il resto è un credito "da farsi ridare"
+        const adv = S.ftype === 'out' && fd.advance ? num(fd.advance) : null;
+        if (adv !== null && adv > 0) {
+          if (adv >= amount) { toast('La parte da farsi ridare deve essere minore del totale'); break; }
+          if (!creditAcc()) { toast('Manca il conto "Da farsi ridare"'); break; }
+          const rows = [{ ...row, amount: Math.round((amount - adv) * 100) / 100 },
+            { type: 'transfer', amount: adv, day: row.day, account_id: row.account_id, to_account_id: creditAcc().id, note: `Anticipo${row.note ? ': ' + row.note : ''}` }];
+          check(await sb.from('fin_tx').insert(rows));
+        } else {
+          check(await sb.from('fin_tx').insert(row));
+        }
         form.reset();
         await reload('fin');
-        toast(S.ftype === 'in' ? 'Entrata salvata 💚' : S.ftype === 'out' ? 'Uscita salvata' : 'Giroconto salvato');
+        toast(adv > 0 ? `Salvato: tua parte ${eur(amount - adv)}, da farsi ridare ${eur(adv)}` : S.ftype === 'in' ? 'Entrata salvata 💚' : S.ftype === 'out' ? 'Uscita salvata' : 'Giroconto salvato');
+        break;
+      }
+      case 'fin-edit': {
+        const t = S.fin.tx.find((x) => x.id === S.fedit?.id);
+        if (!t) break;
+        const amount = num(fd.amount);
+        if (!amount || amount <= 0) { toast('Importo non valido'); break; }
+        const type = S.fedit.type;
+        const upd = { type, amount, day: fd.day || t.day, account_id: +fd.account, note: fd.note?.trim() || null };
+        if (type === 'transfer') {
+          if (fd.to === fd.account) { toast('Scegli due conti diversi'); break; }
+          Object.assign(upd, { to_account_id: +fd.to, category_id: null });
+        } else {
+          if (!fd.category) { toast('Scegli la categoria'); break; }
+          Object.assign(upd, { to_account_id: null, category_id: +fd.category });
+        }
+        check(await sb.from('fin_tx').update(upd).eq('id', t.id));
+        S.fedit = null;
+        await reload('fin');
+        toast('Movimento aggiornato ✓');
+        break;
+      }
+      case 'fund-move': {
+        const amount = num(fd.amount);
+        const fund = myFund(), conto = myAccount();
+        if (!amount || amount <= 0 || !fund || !conto) { toast('Scrivi l\'importo'); break; }
+        const save = form.dataset.dir === 'save';
+        check(await sb.from('fin_tx').insert({ type: 'transfer', amount, day: ymd(new Date()),
+          account_id: save ? conto : fund.id, to_account_id: save ? fund.id : conto, note: save ? 'Messo da parte' : 'Preso dal fondo' }));
+        await reload('fin');
+        toast(save ? `🐷 ${eur(amount)} nel fondo` : `${eur(amount)} presi dal fondo`);
+        break;
+      }
+      case 'fin-repay': {
+        const amount = num(fd.amount);
+        if (!amount || amount <= 0 || !creditAcc()) { toast('Scrivi l\'importo ridato'); break; }
+        check(await sb.from('fin_tx').insert({ type: 'transfer', amount, day: ymd(new Date()), account_id: creditAcc().id, to_account_id: +fd.account, note: 'Soldi ridati' }));
+        await reload('fin');
+        toast('Segnato: soldi ridati 🤝');
         break;
       }
       case 'fin-confirm': {
@@ -1692,7 +1817,10 @@ app.addEventListener('submit', async (e) => {
           const v = num(fd[`ib${a.id}`] ?? '0') ?? 0;
           if (v !== +a.initial_balance) check(await sb.from('fin_accounts').update({ initial_balance: v }).eq('id', a.id));
         }
-        if (fd.newname?.trim()) check(await sb.from('fin_accounts').insert({ name: fd.newname.trim(), icon: '🏦', sort: S.fin.accounts.length + 1 }));
+        if (fd.newname?.trim()) {
+          const savings = fd.newkind === 'savings';
+          check(await sb.from('fin_accounts').insert({ name: fd.newname.trim(), icon: savings ? '🐷' : '🏦', kind: savings ? 'savings' : 'normal', owner: S.user.id, sort: S.fin.accounts.length + 1 }));
+        }
         await reload('fin');
         toast('Conti salvati');
         break;
