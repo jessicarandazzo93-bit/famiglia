@@ -204,3 +204,12 @@ code { background: var(--bg); padding: 1px 5px; border-radius: 5px; font-size: 1
 nav.tabs button { font-size: 10.5px; }
 .warn-box { margin-top: 10px; padding: 10px; border-radius: 10px; background: var(--red-soft); }
 .edit-card { border: 2px solid var(--green); }
+
+/* Pallino con iniziale e menu in alto a destra */
+.usermenu { position: relative; }
+.avatar { width: 36px; height: 36px; border-radius: 50%; border: 0; background: var(--green); color: #fff; font-weight: 700; font-size: 16px; cursor: pointer; display: grid; place-items: center; padding: 0; }
+.menu { position: absolute; right: 0; top: 44px; z-index: 30; min-width: 200px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 24px rgba(0,0,0,.15); padding: 6px; }
+.menu[hidden] { display: none; }
+.menu-head { padding: 8px 10px 10px; border-bottom: 1px solid var(--line); margin-bottom: 4px; font-weight: 600; }
+.menu button { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 10px; border-radius: 8px; cursor: pointer; font-size: 15px; }
+.menu button:hover, .menu button:focus-visible { background: var(--bg); }

@@ -424,7 +424,13 @@ function render() {
   const view = (views[S.tab] || viewOggi)();
   app.innerHTML = `<div class="wrap">
       <div class="top"><span class="who">Ciao ${esc(S.profiles[S.user.id])}</span>
-        <button class="linkbtn" data-act="logout">Esci</button></div>
+        <div class="usermenu">
+          <button class="avatar" data-act="menu" aria-label="Menu" aria-haspopup="true" aria-expanded="false">${esc((S.profiles[S.user.id] || '?').trim().charAt(0).toUpperCase())}</button>
+          <div class="menu" role="menu" hidden>
+            <div class="menu-head">${esc(S.profiles[S.user.id] || '')}<br><span class="small muted">${esc(S.user.email || '')}</span></div>
+            <button role="menuitem" data-act="logout">🚪 Esci</button>
+          </div>
+        </div></div>
       ${view}
     </div>${nav()}`;
 
@@ -1459,6 +1465,12 @@ app.addEventListener('change', (e) => {
   else lbl.classList.toggle('on', e.target.checked);
 });
 
+// il menu in alto si chiude toccando fuori
+document.addEventListener('click', (e) => {
+  if (e.target.closest('.usermenu')) return;
+  document.querySelectorAll('.usermenu .menu').forEach((m) => { m.hidden = true; });
+});
+
 app.addEventListener('click', async (e) => {
   const el = e.target.closest('[data-act]');
   if (!el) return;
@@ -1473,7 +1485,16 @@ app.addEventListener('click', async (e) => {
       case 'go-ciclo': S.tab = 'salute'; S.htab = 'ciclo'; store.set('tab', 'salute'); store.set('htab', 'ciclo'); render(); window.scrollTo(0, 0); break;
       case 'dweek': S.dietWeek = +v; render(); break;
       case 'filter': S.shopFilter = v; render(); break;
-      case 'logout': await sb.auth.signOut(); break;
+      case 'menu': {
+        const m = el.parentElement.querySelector('.menu');
+        m.hidden = !m.hidden;
+        el.setAttribute('aria-expanded', String(!m.hidden));
+        break;
+      }
+      case 'logout':
+        if (!confirm('Vuoi uscire dall\'app? Poi servirà di nuovo la password.')) return;
+        await sb.auth.signOut();
+        break;
       case 'push-on': await enablePush(); break;
       case 'push-off': await disablePush(); break;
       case 'push-test': await testPush(); break;
