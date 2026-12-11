@@ -1,5 +1,5 @@
 ﻿// Network-first: gli aggiornamenti arrivano subito, la cache serve solo offline.
-const CACHE = 'famiglia-v11';
+const CACHE = 'famiglia-v12';
 const SHELL = ['./', './index.html', './styles.css', './app.js', './diet.js', './config.js', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
@@ -16,7 +16,8 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
   e.respondWith(
-    fetch(e.request)
+    // no-cache: chiede sempre al server se c'è una versione nuova (niente file vecchi dalla memoria del telefono)
+    fetch(e.request.url, { cache: 'no-cache', credentials: 'same-origin' })
       .then((res) => {
         const copy = res.clone();
         caches.open(CACHE).then((c) => c.put(e.request, copy));
